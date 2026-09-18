@@ -1,10 +1,3 @@
-"""The ORC case study as a :class:`~orc_bo.systems.base.System`.
-
-Pure delegation: every member calls the pre-existing module-level function with the same
-arguments the pipelines used to pass directly, so the default ("orc") path is byte-identical
-to the historical behaviour. If this file ever contains logic beyond argument shuffling,
-the seam has leaked.
-"""
 from __future__ import annotations
 
 from typing import List, Optional
@@ -27,11 +20,6 @@ TKWARGS = {"device": "cpu", "dtype": torch.double}
 
 
 def _measure(selection, fluids: List, config: AppConfig) -> Optional[torch.Tensor]:
-    """ORC measurement map: one property screen -> ``[Tc, Pc]`` (or None on failure).
-
-    Identical to the targeting module's historical inline body: a failed or non-finite
-    lookup returns None (the attempt is still counted by ``thermo``'s screen registry).
-    """
     j1, j2, x1 = selection
     f1 = fluids[j1]
     f2 = fluids[j2] if j2 is not None else None
@@ -52,7 +40,6 @@ def _measure(selection, fluids: List, config: AppConfig) -> Optional[torch.Tenso
 
 
 def _target_band(normalizer, config: AppConfig):
-    """The historical Tc-band logic from run_twostage, verbatim; Pc spans the observed range."""
     ts = config.twostage
     source_k = config.orc.t_in_source_c + 273.15
     obs_tc_lo = float(normalizer.bounds["lower"][0])
@@ -72,9 +59,6 @@ def _target_band(normalizer, config: AppConfig):
 
 
 def orc_system() -> System:
-    """The default System: the ORC working-fluid case study."""
-    # Imported lazily to avoid a circular import at module load (common imports nothing from
-    # systems, but keeping the coupling one-way at call time is cheap insurance).
     from ..pipelines.common import load_fluids, realize_candidate
 
     return System(

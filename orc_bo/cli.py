@@ -1,17 +1,3 @@
-"""Command-line interface for the orc_bo pipelines.
-
-Examples
---------
-Pure-fluid one-stage run (HEOS backend, works without REFPROP)::
-
-    python -m orc_bo.cli onestage --mode pure --backend HEOS \
-        --n-init 3 --scbo-budget 4 --outdir runs/pure
-
-Mixture one-stage run (requires REFPROP)::
-
-    python -m orc_bo.cli onestage --mode mixture --n-init 3 --scbo-budget 10 \
-        --outdir runs/mixture
-"""
 from __future__ import annotations
 
 import argparse
@@ -54,7 +40,6 @@ def _add_common(sub: argparse.ArgumentParser) -> None:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point. Returns a process exit code."""
     parser = argparse.ArgumentParser(prog="orc-bo", description="ORC working-fluid BO")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
