@@ -1,0 +1,88 @@
+#!/bin/bash
+# PBS array job: the membrane case-study campaign (Hammond A.12, shaped variant).
+#
+# Second case study for the paper: same two pipelines, same cost model, same 4-arm grid as
+# the ORC campaign_v2 -- but the System is the analytic membrane problem, so REFPROP is NOT
+# needed and each task is pure Python/torch. The library is the committed
+# data/polymer_library.csv (160 polymers, engineered: ~33 % infeasible under the shaped
+# min-flux, no pure polymer in the high-performance (FFV, d) hole, best blend beats best
+# pure by ~13.5 % -- see scripts/make_polymer_library.py output).
+#
+# Index map, 1..(4*N_SEEDS):  arm = (IDX-1)/N_SEEDS, seed = (IDX-1)%N_SEEDS
+#   0 onestage/pure   1 onestage/mixture   2 twostage/pure   3 twostage/mixture
+#
+# Submit (50 seeds -> 200 tasks):  qsub -J 1-200 -v N_SEEDS=50 scripts/hpc/membrane.pbs
+# Smoke (2 tasks):                 qsub -J 1-2 -v N_SEEDS=50 scripts/hpc/membrane.pbs
+
+#PBS -N orcbo_membrane
+#PBS -J 1-200
+#PBS -l select=1:ncpus=1:mem=8gb
+# 24 h: two-stage membrane seeds exceed 6 h (GPC retrains + 160-dim acquisition per
+# proposal dominate, not the analytic simulate) -- the first run's 6 h walltime killed
+# 44/50 twostage_pure and 20/50 twostage_mixture tasks.
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o logs/
+
+set -euo pipefail
+
+REPO=${REPO:-$HOME/orc_bo}
+cd "$REPO"
+
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
+source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
+python -V
+
+# Same pot shape as campaign_v2 (100 evals x 50 units, free screens). The library is the
+# whole point of ORC_BO_DATA_CSV here; ORC_BO_SYSTEM switches the case study.
+export ORC_BO_SYSTEM=membrane
+export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
+export ORC_BO_COST_BUDGET=100
+export ORC_BO_PROCESS_COST=50
+export ORC_BO_LAB_COST=0
+export ORC_BO_N_SCREEN_INIT=150
+export ORC_BO_N_SIM_INIT=10
+# 0.02 from the membrane radius probe (2 seeds x {0.05, 0.02}, pool 60, budget 20):
+# at 0.05 loop screens were 3/21 (one seed near-starved); at 0.02 they were 33/42 with the
+# full budget still spent. The campaign's 150-point pool covers more property space, so the
+# smaller radius is the safe side. Per-system choice -- ORC's sweep picked 0.05.
+export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
+
+N_INIT=${N_INIT:-20}
+OUTDIR=${OUTDIR:-bench/membrane_v1}
+N_SEEDS=${N_SEEDS:-50}
+
+IDX=${PBS_ARRAY_INDEX:-1}
+ARM=$(( (IDX - 1) / N_SEEDS ))
+SEED=$(( (IDX - 1) % N_SEEDS ))
+
+case $ARM in
+  0) STAGE=onestage; MODE=pure ;;
+  1) STAGE=onestage; MODE=mixture ;;
+  2) STAGE=twostage; MODE=pure ;;
+  3) STAGE=twostage; MODE=mixture ;;
+  *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS (max 4*N_SEEDS)" >&2; exit 2 ;;
+esac
+
+# Resume guard: a seed is complete iff its summary carries the end-of-run marker. Skipping
+# completed seeds makes the whole array cheap to resubmit after a walltime kill -- only the
+# unfinished tasks do work (crashed partials are overwritten cleanly; RunWriter opens "w").
+DONE_MARKER="$OUTDIR/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
+if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
+  echo "[$(date -Is)] task $IDX -> $STAGE/$MODE seed $SEED already complete; skipping"
+  exit 0
+fi
+
+echo "[$(date -Is)] task $IDX -> membrane/$STAGE/$MODE seed $SEED  (host $(hostname))"
+
+python -m benchmarks.run_benchmark \
+  --stages "$STAGE" --modes "$MODE" \
+  --seed-list "$SEED" --n-init "$N_INIT" \
+  --backend HEOS --workers 1 \
+  --outdir "$OUTDIR"
+
+echo "[$(date -Is)] task $IDX complete"

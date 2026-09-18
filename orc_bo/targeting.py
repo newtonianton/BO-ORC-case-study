@@ -284,6 +284,7 @@ def run_targeting(
     radius: float = 0.05,
     budget_per_target: int = 2,
     mode: str = "mixture",
+    measure=None,
 ) -> Tuple[List[MixtureKey], torch.Tensor, set[MixtureKey], List[dict]]:
     """Drive fluid proposals toward each property target via composite MC qLogEI.
 
@@ -294,7 +295,35 @@ def run_targeting(
     optimum is snapped (a pure vertex when ``mode == "pure"``, otherwise a binary mixture
     edge), screened for its properties, and appended. Returns updated metadata, the property
     tensor, the evaluated set, and per-target success records.
+
+    ``measure`` is the measurement map: ``(j1, j2, x1) -> 1-D property tensor | None``
+    (None = the screen failed; the attempt is still counted by the caller's screen
+    accounting). Defaults to the ORC map -- ``thermo.critical_properties`` returning
+    ``[Tc, Pc]``. The property-space dimension follows whatever the callback returns, which
+    is what keeps the surrounding machinery system-agnostic.
     """
+    if measure is None:
+        def measure(selection: MixtureKey):  # ORC measurement map: screen -> [Tc, Pc]
+            j1, j2, x1 = selection
+            f1 = fluids[j1]
+            f2 = fluids[j2] if j2 is not None else None
+            try:
+                tc, pc = thermo.critical_properties(
+                    f1.name, f2.name if f2 else None, x1, config.thermo,
+                    refprop1=f1.refprop, refprop2=f2.refprop if f2 else None,
+                )
+            except thermo.ThermoError as exc:
+                # No mixing-rule fallback: an unevaluable pair is unrealizable and skipped.
+                # The attempt still cost one lab-scale screen (already counted).
+                logger.warning("Targeting screen failed for %s: %s",
+                               format_mixture_name(f1.name, f2.name if f2 else None, x1), exc)
+                return None
+            if not np.isfinite(tc) or not np.isfinite(pc):
+                logger.warning("Targeting: invalid properties for %s",
+                               format_mixture_name(f1.name, f2.name if f2 else None, x1))
+                return None
+            return torch.tensor([tc, pc], **TKWARGS)
+
     if targets_real.numel() == 0:
         normalizer.maybe_expand(p_real)
         return metadata, p_real, evaluated_mixtures, []
@@ -356,6 +385,7 @@ def run_targeting(
                 mode, x_cand.squeeze(0), onehot, evaluated_mixtures,
                 composition_threshold=config.mixture.composition_threshold,
                 min_frac=config.mixture.min_mole_frac,
+                representation=config.bo.chem_representation,
             )
             if selection not in claimed: # so we don't propose same chemical mixture twice, stored in claimed chemicals
                 proposed[k] = selection
@@ -368,25 +398,11 @@ def run_targeting(
 
         for k, (j1, j2, x1) in proposed.items():
             evaluated_mixtures.add((j1, j2, x1))
-            f1 = fluids[j1]
-            f2 = fluids[j2] if j2 is not None else None
-            try:
-                tc, pc = thermo.critical_properties(
-                    f1.name, f2.name if f2 else None, x1, config.thermo,
-                    refprop1=f1.refprop, refprop2=f2.refprop if f2 else None,
-                )
-            except thermo.ThermoError as exc:
-                # No mixing-rule fallback: an unevaluable pair is unrealizable and skipped.
-                # The attempt still cost one lab-scale screen (already counted).
-                logger.warning("Targeting screen failed for %s: %s",
-                               format_mixture_name(f1.name, f2.name if f2 else None, x1), exc)
-                continue
-            if not np.isfinite(tc) or not np.isfinite(pc):
-                logger.warning("Targeting: invalid properties for %s",
-                               format_mixture_name(f1.name, f2.name if f2 else None, x1))
+            props = measure((j1, j2, x1))   # system's measurement map; None = failed screen
+            if props is None:
                 continue
             metadata.append((j1, j2, x1))
-            p_real = torch.cat([p_real, torch.tensor([[tc, pc]], **TKWARGS)], dim=0) # [Tc, Pc] vectors
+            p_real = torch.cat([p_real, props.unsqueeze(0)], dim=0) # property vectors
             x_train = torch.cat([x_train, simplex_row(onehot, j1, j2, x1).unsqueeze(0)], dim=0) # chemical composition vectors
             tries_left[k] -= 1
 

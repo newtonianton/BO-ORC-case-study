@@ -1,0 +1,64 @@
+# ORC-BO run parameters (these must match across seeds before pooling results)
+# run: stage=twostage mode=mixture backend=REFPROP seed=9 n_init=5 scbo_budget=10
+# dataset: /rds/general/user/nt923/home/orc_bo/orc_bo/data/Joback_Refrigerants.csv
+# [orc] t_in_source_c=150.0 t_out_source_c=135.0 t_in_sink_c=25.0 t_out_sink_c=35.0 mfr_source=15.0 pump_eff=0.8 turbine_eff=0.65 generator_eff=0.97 source_pressure_pa=500000.0 sink_pressure_pa=400000.0 pinch_evap_k=20.0 pinch_cond_k=10.0 use_recuperator=True dt_recup_k=15.0 eta_max=0.35 infeasible_penalty=-0.05 infeasible_pinch=500.0
+# [bo] scbo_dim=2 batch_size=4 scbo_n_init=10 n_candidates=5000 tr_length_init=0.8 tr_length_min=0.015625 tr_length_max=1.6 success_tolerance=3 mc_samples=512 num_restarts=10 raw_samples=512 scbo_max_retries=4 gp_noise=1e-05 gp_max_noise=1.0 cost_budget=50.0 process_cost=50.0 lab_cost=0.0 log_pressure_scale=True physical_bounds=True bounds_temp_buffer_k=10.0 grid_polish=True grid_polish_coarse=16 grid_polish_fine=9
+# [mixture] min_mole_frac=0.05 composition_threshold=0.01 init_uniform_composition=True
+# [twostage] n_property_targets=20 required_valid_init=5 target_budget=3 radius_norm=0.15 gpc_feasibility_threshold=0.5 gpc_candidates=20000 gpc_max_rounds=4 gpc_steps=200 gpc_lr=0.1 system_budget=3 validity_prior_mean=0.0 step8_proposal=inverse failure_allowance=0 use_tc_band=False tc_min_k=None tc_max_k=None
+# [thermo] backend=REFPROP
+# ---- evaluated fluids ----
+MethylOleate[0.88]&Acetone[0.12]
+R245fa[0.93]&Toluene[0.07]
+D5[0.06]&n-Octane[0.94]
+n-Butane[0.50]&R11[0.50]
+trans-2-Butene[0.76]&D5[0.24]
+MethylOleate[0.57]&trans-2-Butene[0.43]
+MethylOleate[0.72]&Acetone[0.28]
+n-Octane[0.53]&MethylOleate[0.47]
+n-Octane[0.51]&MethylOleate[0.49]
+n-Octane[0.50]&MethylOleate[0.50]
+MethylOleate[0.55]&n-Octane[0.45]
+MethylOleate[0.56]&n-Octane[0.44]
+MethylOleate[0.77]&n-Butane[0.23]
+MethylOleate[0.69]&trans-2-Butene[0.31]
+MethylOleate[0.67]&trans-2-Butene[0.33]
+MethylOleate[0.66]&trans-2-Butene[0.34]
+MethylOleate[0.65]&trans-2-Butene[0.35]
+MethylOleate[0.64]&trans-2-Butene[0.36]
+MethylOleate[0.68]&MD4M[0.32]
+R11[0.66]&n-Butane[0.34]
+trans-2-Butene[0.83]&R11[0.17]
+trans-2-Butene[0.71]&n-Butane[0.29]
+trans-2-Butene[0.69]&n-Butane[0.31]
+trans-2-Butene[0.67]&n-Butane[0.33]
+trans-2-Butene[0.54]&MD4M[0.46]
+trans-2-Butene[0.61]&n-Butane[0.39]
+n-Octane[0.52]&trans-2-Butene[0.48]
+R245fa[0.51]&MethylOleate[0.49]
+MethylOleate[0.59]&trans-2-Butene[0.41]
+n-Butane[0.64]&MD4M[0.36]
+Acetone[0.62]&MethylOleate[0.38]
+R11[0.66]&Acetone[0.34]
+n-Octane[0.50]&MD4M[0.50]
+Acetone[0.60]&R11[0.40]
+trans-2-Butene[0.57]&R245fa[0.43]
+Acetone[0.50]&n-Octane[0.50]
+Acetone[0.50]&R11[0.50]
+Acetone[0.66]&R11[0.34]
+R11[0.55]&Acetone[0.45]
+trans-2-Butene[0.68]&R245fa[0.32]
+R11[0.64]&trans-2-Butene[0.36]
+R11[0.61]&trans-2-Butene[0.39]
+MD4M[0.69]&R11[0.31]
+MD4M[0.85]&Acetone[0.15]
+MethylOleate[0.61]&MD4M[0.39]
+MethylOleate[0.67]&MD4M[0.33]
+MethylOleate[0.64]&MD4M[0.36]
+MethylOleate[0.52]&MD4M[0.48]
+MethylOleate[0.51]&MD4M[0.49]
+MD4M[0.50]&MethylOleate[0.50]
+# total cost spent: 2500.0
+# n_lab_screens: 40
+# n_loop_screens: 10
+# carnot_guard: 0/19126 simulate calls (0.00%) exceeded the eta ceiling 0.2954 and were rejected (no issue)
+# backend could not evaluate 0/50 fluids (0%)

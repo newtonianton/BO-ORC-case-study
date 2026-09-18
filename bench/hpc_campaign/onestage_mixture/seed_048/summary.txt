@@ -1,0 +1,62 @@
+# ORC-BO run parameters (these must match across seeds before pooling results)
+# run: stage=onestage mode=mixture backend=REFPROP seed=48 n_init=5 scbo_budget=45
+# dataset: /rds/general/user/nt923/home/orc_bo/orc_bo/data/Joback_Refrigerants.csv
+# [orc] t_in_source_c=150.0 t_out_source_c=135.0 t_in_sink_c=25.0 t_out_sink_c=35.0 mfr_source=15.0 pump_eff=0.8 turbine_eff=0.65 generator_eff=0.97 source_pressure_pa=500000.0 sink_pressure_pa=400000.0 pinch_evap_k=20.0 pinch_cond_k=10.0 use_recuperator=True dt_recup_k=15.0 eta_max=0.35 infeasible_penalty=-0.05 infeasible_pinch=500.0
+# [bo] scbo_dim=2 batch_size=4 scbo_n_init=10 n_candidates=5000 tr_length_init=0.8 tr_length_min=0.015625 tr_length_max=1.6 success_tolerance=3 mc_samples=512 num_restarts=10 raw_samples=512 scbo_max_retries=4 gp_noise=1e-05 gp_max_noise=1.0 cost_budget=50.0 process_cost=50.0 lab_cost=0.0 log_pressure_scale=True physical_bounds=True bounds_temp_buffer_k=10.0 grid_polish=True grid_polish_coarse=16 grid_polish_fine=9
+# [mixture] min_mole_frac=0.05 composition_threshold=0.01 init_uniform_composition=True
+# [twostage] n_property_targets=20 required_valid_init=5 target_budget=3 radius_norm=0.15 gpc_feasibility_threshold=0.5 gpc_candidates=20000 gpc_max_rounds=4 gpc_steps=200 gpc_lr=0.1 system_budget=3 validity_prior_mean=0.0 step8_proposal=inverse failure_allowance=0 use_tc_band=False tc_min_k=None tc_max_k=None
+# [thermo] backend=REFPROP
+# ---- evaluated fluids ----
+MD4M[0.75]&n-Hexane[0.25]
+R40[0.42]&IsoButene[0.58]
+n-Decane[0.50]&R11[0.50]
+CycloHexane[0.75]&MD3M[0.25]
+Ethanol[0.88]&MethylLinolenate[0.12]
+IsoButene[0.61]&R40[0.39]
+R40[0.64]&CycloHexane[0.36]
+R40[0.53]&IsoButene[0.47]
+R40[0.52]&IsoButene[0.48]
+R40[0.81]&CycloHexane[0.19]
+R40[0.66]&IsoButene[0.34]
+R40[0.60]&IsoButene[0.40]
+R40[0.59]&IsoButene[0.41]
+R40[0.57]&IsoButene[0.43]
+R40[0.56]&IsoButene[0.44]
+R40[0.54]&IsoButene[0.46]
+R40[0.55]&IsoButene[0.45]
+IsoButene[0.51]&R40[0.49]
+R40[0.91]&MD3M[0.09]
+IsoButene[0.79]&CycloHexane[0.21]
+R40[0.85]&IsoButene[0.15]
+R40[0.79]&IsoButene[0.21]
+R40[0.73]&IsoButene[0.27]
+R40[0.93]&IsoButene[0.07]
+R40[0.95]&IsoButene[0.05]
+R40[0.72]&IsoButene[0.28]
+MD4M[0.52]&R40[0.48]
+R40[0.94]&CycloHexane[0.06]
+R40[0.90]&CycloHexane[0.10]
+R40[0.91]&CycloHexane[0.09]
+R40[0.94]&n-Hexane[0.06]
+R40[0.82]&n-Hexane[0.18]
+R40[0.85]&CycloHexane[0.15]
+n-Hexane[0.50]&R40[0.50]
+R40[0.67]&CycloHexane[0.33]
+n-Hexane[0.64]&R40[0.36]
+n-Hexane[0.61]&R40[0.39]
+R40[0.89]&n-Hexane[0.11]
+R40[0.86]&n-Hexane[0.14]
+n-Hexane[0.77]&IsoButene[0.23]
+R40[0.69]&n-Hexane[0.31]
+R40[0.88]&CycloHexane[0.12]
+n-Hexane[0.60]&IsoButene[0.40]
+n-Hexane[0.86]&IsoButene[0.14]
+R40[0.71]&n-Hexane[0.29]
+n-Hexane[0.90]&Acetone[0.10]
+R40[0.67]&IsoButene[0.33]
+n-Hexane[0.61]&Acetone[0.39]
+n-Hexane[0.75]&Acetone[0.25]
+n-Hexane[0.74]&Acetone[0.26]
+# total cost spent: 2500.0
+# carnot_guard: 0/16884 simulate calls (0.00%) exceeded the eta ceiling 0.2954 and were rejected (no issue)
+# backend could not evaluate 0/50 fluids (0%)

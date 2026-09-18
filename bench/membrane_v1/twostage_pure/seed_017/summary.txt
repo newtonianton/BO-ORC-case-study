@@ -1,0 +1,114 @@
+# ORC-BO run parameters (these must match across seeds before pooling results)
+# run: stage=twostage mode=pure backend=HEOS seed=17 n_init=20 scbo_budget=10
+# dataset: /rds/general/user/nt923/home/orc_bo/orc_bo/data/polymer_library.csv
+# system: membrane
+# [orc] t_in_source_c=150.0 t_out_source_c=135.0 t_in_sink_c=25.0 t_out_sink_c=35.0 mfr_source=15.0 pump_eff=0.8 turbine_eff=0.65 generator_eff=0.97 source_pressure_pa=500000.0 sink_pressure_pa=400000.0 pinch_evap_k=20.0 pinch_cond_k=10.0 use_recuperator=False dt_recup_k=15.0 eta_max=0.35 infeasible_penalty=-0.05 infeasible_pinch=500.0
+# [bo] chem_representation=onehot scbo_dim=2 batch_size=4 scbo_n_init=10 n_candidates=5000 tr_length_init=0.8 tr_length_min=0.015625 tr_length_max=1.6 success_tolerance=3 mc_samples=512 num_restarts=10 raw_samples=512 scbo_max_retries=4 gp_noise=1e-05 gp_max_noise=1.0 cost_budget=100.0 process_cost=50.0 lab_cost=0.0 log_pressure_scale=True physical_bounds=True bounds_temp_buffer_k=10.0 grid_polish=True grid_polish_coarse=16 grid_polish_fine=9
+# [mixture] min_mole_frac=0.05 composition_threshold=0.01 init_uniform_composition=True
+# [twostage] n_property_targets=20 n_screen_init=150 required_valid_init=10 target_budget=3 radius_norm=0.02 gpc_feasibility_threshold=0.5 gpc_candidates=20000 gpc_max_rounds=4 gpc_steps=200 gpc_lr=0.1 system_budget=3 validity_prior_mean=0.0 step8_proposal=inverse init_selection=maximin failure_allowance=0 use_tc_band=False tc_min_k=None tc_max_k=None
+# [thermo] backend=HEOS
+# [membrane] perm_scale=1000.0 perm_ffv_ref=0.15 perm_ffv_tau=0.05 perm_d_coef=0.1 sel_scale=50.0 sel_ffv_tau=0.1 sel_d_center=5.0 sel_d_width=4.0 strength_scale=100.0 strength_ffv_ref=0.4 strength_d_ref=10.0 barrer_si=1e-10 area_cost=0.1 pressure_cost=10.0 pressure_area_limit=100.0 area_lo=10.0 area_hi=1000.0 thickness_lo=0.1 thickness_hi=10.0 dp_lo=1.0 dp_hi=20.0 w_rec=1000.0 min_flux=4e-05 infeasible_penalty=-300.0
+# ---- evaluated fluids ----
+p032
+p129
+p002
+p106
+p121
+p155
+p017
+p094
+p021
+p139
+p005
+p061
+p086
+p027
+p096
+p149
+p056
+p059
+p157
+p130
+p079
+p049
+p007
+p151
+p016
+p034
+p119
+p158
+p105
+p090
+p018
+p025
+p069
+p098
+p013
+p010
+p141
+p020
+p012
+p046
+p053
+p147
+p133
+p083
+p134
+p114
+p112
+p127
+p045
+p024
+p091
+p006
+p068
+p137
+p152
+p036
+p115
+p075
+p003
+p142
+p108
+p042
+p117
+p028
+p080
+p072
+p039
+p038
+p116
+p102
+p076
+p148
+p087
+p029
+p019
+p100
+p107
+p123
+p099
+p126
+p071
+p103
+p143
+p159
+p111
+p074
+p058
+p050
+p085
+p138
+p035
+p008
+p064
+p146
+p063
+p055
+p110
+p128
+p001
+p113
+# total cost spent: 5000.0
+# n_lab_screens: 150
+# n_loop_screens: 10

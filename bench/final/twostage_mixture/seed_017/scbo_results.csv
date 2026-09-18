@@ -1,0 +1,17 @@
+phase,order,mixture,mode,comp1,comp2,x1,Tc_K,Pc_Pa,eta,p_evap_bar,p_cond_bar,cost
+INIT,1,MethylPalmitate[0.48]&Dichloroethane[0.52],mixture,MethylPalmitate,Dichloroethane,0.48,654.432,2062174.7959017202,-0.05,-1.0,-1.0,51.0
+INIT,2,Cyclopentane[0.50]&MD3M[0.50],mixture,Cyclopentane,MD3M,0.5,570.34,1500274.660368653,-0.05,-1.0,-1.0,61.0
+INIT,3,n-Octane[0.36]&Dichloroethane[0.64],mixture,n-Octane,Dichloroethane,0.36,564.1704,4017333.824327668,0.11960039781875853,2.0722930485671833,0.12969362804673734,71.0
+INIT,4,Dichloroethane[0.48]&Acetone[0.52],mixture,Dichloroethane,Acetone,0.48,533.78,5155819.945235213,0.11175421088251934,4.574996216444636,0.39741150731549124,81.0
+INIT,5,Dichloroethane[0.40]&MethylPalmitate[0.60],mixture,Dichloroethane,MethylPalmitate,0.4,677.64,1821313.3762591914,-0.05,-1.0,-1.0,91.0
+OPT,6,n-Heptane[0.49]&Methanol[0.51],mixture,n-Heptane,Methanol,0.49,493.4987729988237,4447932.445861667,-0.05,-1.0,-1.0,101.0
+OPT,7,IsoButene[0.50]&CycloHexane[0.50],mixture,IsoButene,CycloHexane,0.5,501.65570464843745,5042236.209383221,0.06165279190798355,6.915642133735605,2.217127927139772,111.0
+OPT,8,o-Xylene[0.50]&EthyleneOxide[0.50],mixture,o-Xylene,EthyleneOxide,0.5,549.5895,4459038.891011608,0.007256689876650013,1.323847874823499,1.1345166041723893,121.0
+OPT,9,Methanol[0.48]&Cyclopentane[0.52],mixture,Methanol,Cyclopentane,0.48,512.5168,9183079.20712301,-0.05,-1.0,-1.0,131.0
+OPT,10,MethylOleate[0.49]&MD3M[0.51],mixture,MethylOleate,MD3M,0.49,703.9496,1200224.876222343,-0.05,-1.0,-1.0,141.0
+OPT,11,EthylBenzene[0.47]&HeavyWater[0.53],mixture,EthylBenzene,HeavyWater,0.47000000000000003,631.28531,15406944.563616734,-0.05,-1.0,-1.0,151.0
+OPT,12,DimethylCarbonate[0.49]&MethylPalmitate[0.51],mixture,DimethylCarbonate,MethylPalmitate,0.49,657.98,2912641.8632876747,-0.05,-1.0,-1.0,161.0
+OPT,13,CycloHexane[0.50]&SulfurDioxide[0.50],mixture,CycloHexane,SulfurDioxide,0.5,492.12,7483336.613943628,-0.05,-1.0,-1.0,171.0
+OPT,14,MethylLinoleate[0.49]&MethylLinolenate[0.51],mixture,MethylLinoleate,MethylLinolenate,0.49,786.2029443770253,1364419.5915291277,0.11159065661858954,0.00010967612232445005,7.983347769316e-08,181.0
+OPT,15,D6[0.49]&R236EA[0.51],mixture,D6,R236EA,0.49,526.7765999999999,1255807.785611278,-0.05,-1.0,-1.0,191.0
+OPT,16,MethylOleate[0.48]&n-Dodecane[0.52],mixture,MethylOleate,n-Dodecane,0.48,717.5720000000001,1577805.8097183425,0.013447444318494742,0.0006440196045813275,0.00030889467100566313,201.0

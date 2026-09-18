@@ -1,0 +1,3 @@
+config,n_seeds,mean_best_eta,std_best_eta,ci_low,ci_high,max_best_eta
+onestage_mixture,50,0.116444,0.002548,0.115702,0.117126,0.120482
+twostage_mixture,50,0.117113,0.002592,0.116371,0.117780,0.120111

@@ -1,0 +1,92 @@
+#!/bin/bash
+# PBS array job: init-size sensitivity sweep (both case studies).
+#
+# Motivation: one-stage's 20 random init simulations already put its median at a high level
+# before BO starts, which muddies the attribution of the early gap. This sweep varies the
+# init sizes:
+#
+#   ORC (full library, mixture, campaign_v2 settings; pair against campaign_v2's existing
+#   one-stage-20 and two-stage-10 arms -- those are NOT re-run):
+#     arm 0: onestage N_INIT=15  -> bench/init_sweep/orc_one15
+#     arm 1: onestage N_INIT=10  -> bench/init_sweep/orc_one10
+#
+#   Membrane (membrane_v1 settings; pair against membrane_v1's one-stage-20 / two-stage-10):
+#     arm 2: onestage/pure    init 15   arm 3: onestage/mixture init 15
+#     arm 4: twostage/pure    init 15   arm 5: twostage/mixture init 15
+#     -> bench/init_sweep/membrane15
+#
+# Index map, 1..(6*N_SEEDS): arm = (IDX-1)/N_SEEDS, seed = (IDX-1)%N_SEEDS
+# Submit (50 seeds -> 300 tasks):  qsub -J 1-300 -v N_SEEDS=50 scripts/hpc/init_sweep.pbs
+
+#PBS -N orcbo_initsweep
+#PBS -J 1-300
+#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o logs/
+
+set -euo pipefail
+
+REPO=${REPO:-$HOME/orc_bo}
+cd "$REPO"
+
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export ORC_BO_REFPROP_PATH=${ORC_BO_REFPROP_PATH:-$HOME/refprop}
+
+module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
+source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
+python -V
+
+# Shared pot/settings (identical to campaign_v2 / membrane_v1)
+export ORC_BO_COST_BUDGET=100
+export ORC_BO_PROCESS_COST=50
+export ORC_BO_LAB_COST=0
+export ORC_BO_N_SCREEN_INIT=150
+export ORC_BO_RECUPERATOR=1
+export ORC_BO_GRID_POLISH=1
+
+N_SEEDS=${N_SEEDS:-50}
+IDX=${PBS_ARRAY_INDEX:-1}
+ARM=$(( (IDX - 1) / N_SEEDS ))
+SEED=$(( (IDX - 1) % N_SEEDS ))
+
+case $ARM in
+  0) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=10; OUT=bench/init_sweep/orc_one15 ;;
+  1) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=10; N_SIM=10; OUT=bench/init_sweep/orc_one10 ;;
+  2) SYS=membrane; STAGE=onestage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
+  3) SYS=membrane; STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
+  4) SYS=membrane; STAGE=twostage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
+  5) SYS=membrane; STAGE=twostage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
+  *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS (max 6*N_SEEDS)" >&2; exit 2 ;;
+esac
+
+export ORC_BO_N_SIM_INIT=$N_SIM
+if [ "$SYS" = "membrane" ]; then
+  export ORC_BO_SYSTEM=membrane
+  export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
+  export ORC_BO_RADIUS_NORM=0.02      # membrane probe choice
+  BACKEND=HEOS                        # inert for the analytic system
+else
+  export ORC_BO_DATA_CSV="$REPO/orc_bo/data/Joback_Refrigerants.csv"
+  export ORC_BO_RADIUS_NORM=0.05      # ORC sweep choice
+  BACKEND=REFPROP
+fi
+
+# Resume guard: skip seeds whose summary already carries the end-of-run marker.
+DONE_MARKER="$OUT/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
+if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
+  echo "[$(date -Is)] task $IDX -> $SYS/$STAGE/$MODE seed $SEED already complete; skipping"
+  exit 0
+fi
+
+echo "[$(date -Is)] task $IDX -> $SYS/$STAGE/$MODE n_init=$N_INIT seed $SEED (host $(hostname))"
+
+python -m benchmarks.run_benchmark \
+  --stages "$STAGE" --modes "$MODE" \
+  --seed-list "$SEED" --n-init "$N_INIT" \
+  --backend "$BACKEND" --workers 1 \
+  --outdir "$OUT"
+
+echo "[$(date -Is)] task $IDX complete"

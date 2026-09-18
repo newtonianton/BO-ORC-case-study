@@ -1,0 +1,31 @@
+# Chys et al. (2012), "Potential of zeotropic mixtures as working fluids in organic Rankine
+# cycles", Energy 44:623-632, Table 4 (low-temperature heat source: 150 -> 135 C, recuperated
+# cycle with dt_recup = 15 C). Transcribed from `Original Paper.pdf` p. 5.
+#
+# `medium` uses the PAPER's fluid names; scripts/validate_chys.py maps them onto the dataset's
+# names (e.g. Hexane -> n-Hexane). Fluids absent from our library (Isobutane, Solkatherm) are
+# retained here for completeness and reported as skipped rather than silently dropped.
+#
+# x1 is the mole fraction of comp1 (the paper writes it as "0.30e0.70" = 0.30/0.70).
+# eta_pct is the paper's reported cycle efficiency in percent.
+# The 3 ternary blends in Table 4 are omitted: our search space is pure + binary only.
+medium,comp1,comp2,x1,p_evap_bar,p_cond_bar,eta_pct
+Isobutane,Isobutane,,1.0,30.8,5.9,8.58
+R245fa,R245fa,,1.0,20.3,2.9,9.61
+Isopentane,Isopentane,,1.0,11.0,1.7,10.38
+R365mfc,R365mfc,,1.0,9.4,1.2,10.40
+Pentane,Pentane,,1.0,9.2,1.3,10.48
+Cyclopentane,Cyclopentane,,1.0,6.5,0.9,10.63
+Isohexane,Isohexane,,1.0,4.9,0.6,10.73
+Hexane,Hexane,,1.0,4.0,0.4,10.77
+Cyclohexane,Cyclohexane,,1.0,2.8,0.3,10.85
+Toluene,Toluene,,1.0,1.3,0.1,10.86
+Solkatherm,Solkatherm,,1.0,9.7,1.3,10.58
+R245fa-R365mfc,R245fa,R365mfc,0.30,13.1,1.5,10.82
+R245fa-Isopentane,R245fa,Isopentane,0.20,14.7,2.0,10.82
+Isobutane-Isopentane,Isobutane,Isopentane,0.26,15.3,2.2,10.99
+R245fa-Pentane,R245fa,Pentane,0.24,13.3,1.7,11.12
+Isopentane-Isohexane,Isopentane,Isohexane,0.43,7.6,0.9,11.49
+Pentane-Hexane,Pentane,Hexane,0.50,6.4,0.7,11.55
+Isopentane-Cyclohexane,Isopentane,Cyclohexane,0.79,9.1,1.1,11.57
+Isopentane-Hexane,Isopentane,Hexane,0.61,8.1,0.9,11.58

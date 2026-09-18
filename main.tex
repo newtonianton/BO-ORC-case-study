@@ -20,6 +20,10 @@
 \usepackage{etoolbox}
 \usepackage{nomencl}
 \usepackage{color,soul}
+\usepackage{tikz}
+\usepackage{float}
+\usetikzlibrary{positioning, fit, backgrounds, shadows, arrows.meta, calc}
+\usepackage{pgfplots}
 
 \journal{xxx}
 
@@ -189,6 +193,21 @@ where $f^*_n$ is the best observed value so far, and $\mathbb{E}_n[\cdot]$ is th
 In practice, we use Log Expected Improvement as it is more computationally stable whilst yielding the same optimal point. \cite{ament2023unexpected}
 
 
+\subsection{Multi-Output Gaussian Processes}
+\label{sec:mogp}
+Standard Gaussian processes are traditionally formulated to model single-task scalar functions, $f: \mathcal{X} \rightarrow \mathbb{R}$. However, in many complex design problems—such as chemical and material optimization—evaluating a candidate $x$ yields a vector of multiple distinct, yet physically related properties, $f(x) = (f_1(x), \dots, f_M(x))^\top \in \mathbb{R}^M$. To model these intermediate properties simultaneously, we extend the standard framework to a Multi-Output Gaussian Process (MOGP). Citation needed.
+
+An MOGP places a joint Gaussian prior over a vector-valued function. It is fully specified by a vector-valued mean function $\mu(x) \in \mathbb{R}^M$ and a matrix-valued cross-covariance function $K(x, x') \in \mathbb{R}^{M \times M}$:
+$$
+f(x) \sim \mathcal{GP}(\mu(x), K(x, x'))
+$$
+where the matrix entry $K_{m, m'}(x, x') = \text{cov}(f_m(x), f_{m'}(x'))$ captures the covariance not only between two input locations $x$ and $x'$, but also the correlation between two distinct outputs $m$ and $m'$. 
+
+Depending on the degree of correlation between the physical properties, MOGPs can either explicitly learn inter-task correlations (e.g., via the Linear Model of Coregionalization) or model the outputs as conditionally independent given the inputs by utilizing a block-diagonal covariance matrix. The independent approach remains highly computationally efficient while still allowing the surrogate to output a joint multivariate posterior distribution. 
+
+In our proposed two-stage methodology, we will leverage a multi-output GP surrogate to efficiently map from the discrete chemical design space to a lower-dimensional, continuous thermodynamic property space. By training a single MOGP to predict multiple physical properties simultaneously, we can rapidly evaluate distance metrics to theoretical targets without needing to retrain individual models for each property.
+
+
 
 
 \section{Problem Formulation}
@@ -233,8 +252,8 @@ The testing procedure ($\mathcal{T}$) takes a given chemical with properties $p$
 
 \hl{Sections below for Nathan}
 
-\label{sec:architecture}
 \section{One-Stage Architecture}
+\label{sec:architecture}
 
 The direct approach optimises over the chemical space itself, treating the end-to-end mapping from chemical selection to optimal performance as a single black box. Mathematically, it attempts to directly solve the nested problem:
 $$c^{\star} = \arg\max_{c\in\mathcal{C}} \max_{u\in\mathcal{U}} \mathcal{T}\big(\mathcal{M}(c), u\big)$$
@@ -246,6 +265,8 @@ The indirect formulation reasons in the intermediate space $\mathcal{P}$. The pr
 
 The property-space architecture utilises a hierarchical Bayesian optimisation framework to navigate the relationship between chemical identity, physical properties, and process performance. %For a fixed set of operating conditions u∈Uu \in \mathcal{U}, the evaluation procedure is defined as η=T(M(c),u)\eta = \mathcal{T}(\mathcal{M}(c), u), where M\mathcal{M} maps a chemical cc to its property vector pp, and T\mathcal{T} represents the process model. 
 
+
+
 The architecture operates via a nested optimisation loop:
 \begin{enumerate}
     \item \textbf{Outer Loop (Fluid Selection):} Operates over the property space $\mathcal{P}$ and chemical space $\mathcal{C}$. It uses four primary GP surrogates to select the next fluid $c_{T+1}$ by maximising a constrained acquisition, in which we weight the Expected Improvement by the respective probabilities:
@@ -254,10 +275,88 @@ The architecture operates via a nested optimisation loop:
     p^{\star} = \arg\max_{p \in \mathcal{P}} \underbrace{P_{\text{valid}}(p)}_{\mathrm{GPC2}} \cdot \underbrace{P_{\text{reach}}(p)}_{\mathrm{GPC1}} \cdot \underbrace{\mathrm{EI}(p)}_{\mathrm{GPR2}}
     \end{equation}
 
-    Once $p^{\star}$ is identified, the targeting stage realises it as a chemical $c$.
-        
-    \item \textbf{Inner Loop (Operating Condition Optimisation):} For a candidate fluid identified by the outer loop, the system must determine optimal performance $\eta^*$. We implement a separate, sub-region constrained optimisation over the operating conditions $u \in \mathcal{U}(c)$. The resulting performance $\eta$, along with the validity outcomes, is used to update the continuous efficiency surrogate (GPR2) and the validity classifier (GPC2) for the next iteration. The chemical mapping surrogates remain fixed during this sequential loop.
+    Once $p^{\star}$ is identified, the targeting stage uses the compositional surrogate ($\mathrm{GPR1}$) to realise it as a chemical $c$. Each realisation attempt screens a small number of new candidate mixtures at lab-scale cost. Every screened candidate is appended to $\mathcal{D}_{cp}$, allowing $\mathrm{GPR1}$ to learn the measurement map $\mathcal{M}$ entirely from cheap data and be refit prior to the next proposal. Finally, the ultimate success or failure of the targeting stage to reach $p^{\star}$ within tolerance supplies a fresh label on which the reachability classifier ($\mathrm{GPC1}$) is retrained.
+
+    \item \textbf{Inner Loop (Operating Condition Optimisation):} For the candidate fluid $c$ successfully realised by the outer loop, the system must determine its optimal performance $\eta^*$. We implement a separate, sub-region constrained optimisation over the operating conditions $u \in \mathcal{U}(c)$. This yields a single process-scale outcome---the performance $\eta$ and its validity---which is then used to update the continuous efficiency surrogate ($\mathrm{GPR2}$) and the validity classifier ($\mathrm{GPC2}$) for the next iteration. 
 \end{enumerate}
+
+
+\definecolor{outerblue}{RGB}{230, 240, 255}
+\definecolor{innerorange}{HTML}{fff4e5}
+\definecolor{accentblue}{RGB}{0, 102, 204}
+\definecolor{accentorange}{RGB}{204, 102, 0}
+\definecolor{modelgray}{RGB}{245, 245, 245}
+
+\begin{tikzpicture}[
+    font=\sffamily\small,
+    >=Stealth,
+    block/.style={rectangle, draw=accentblue, fill=white, thick, text width=3.6cm,
+                  align=center, rounded corners, minimum height=1.2cm, copy shadow},
+    innerblock/.style={rectangle, draw=accentorange, fill=white, thick, text width=3.2cm,
+                  align=center, rounded corners, minimum height=1cm},
+    model/.style={rectangle, draw=gray, fill=modelgray, dashed, text width=2.9cm,
+                  align=center, minimum height=0.85cm, font=\scriptsize\sffamily},
+    io/.style={font=\scriptsize\ttfamily, text=gray!55!black}
+]
+    % ---------- SURROGATE POOL (top left) ----------
+    \node (models_title) at (0.2,0) {\textbf{Property-Space Surrogates}};
+    \node (gpc1) [model, below=0.35cm of models_title, xshift=-1.75cm]
+        {\textbf{GPC1} Reachability\\[1pt]{\io $p \to [0,1]$}};
+    \node (gpc2) [model, below=0.35cm of models_title, xshift=1.75cm]
+        {\textbf{GPC2} Validity\\[1pt]{\io $p \to [0,1]$}};
+    \node (gpr2) [model, below=0.3cm of gpc1, xshift=1.75cm]
+        {\textbf{GPR2} Performance\\[1pt]{\io $p \to \eta^{\dagger}$}};
+
+    \begin{scope}[on background layer]
+        \node[fill=gray!8, draw=gray!40, rounded corners,
+              fit=(models_title)(gpc1)(gpc2)(gpr2), inner sep=10pt] (surrogates_box) {};
+    \end{scope}
+
+    % ---------- CYCLE NODES ----------
+    \node (acq)    [block]      at (0.3,-6.5)  {\textbf{Constrained Acquisition}\\[2pt]
+                                              $\arg\max\ \pi_{\mathrm{sys}}\,\pi_{\mathrm{reach}}\,\mathrm{EI}$};
+    \node (target) [block]      at (7,-6.8)  {\textbf{Targeting Stage} (GPR1)\\[2pt]
+                                              realise $p^\star$ as $c \in \mathcal{C}$\\[2pt]
+                                              {\io GPR1: $c \to p$}};
+    \node (inner_opt) [innerblock] at (7,-3.7) {\textbf{Operating-Condition}\\\textbf{Optimisation}\\[2pt]
+                                              SCBO: $\max_{u \in \mathcal{U}(c)} \eta(u)$\\[1pt]
+                                              {\scriptsize trust region, iterated}};
+    \node (outcome) [innerblock] at (7,-0.6) {\textbf{Evaluation Outcome}\\[2pt]
+                                              $(\eta^{\dagger},\, \mathrm{validity})$};
+
+    % routing coordinates
+    \coordinate (r1) at (7,-8.2);
+    \coordinate (r2) at (-3.9,-8.2);
+
+    \begin{scope}[on background layer]
+        \node[fill=innerorange, draw=accentorange, dashed, thick, rounded corners,
+              fit=(inner_opt)(outcome), inner sep=15pt,
+              label={[accentorange, font=\sffamily\small]above:\textbf{Inner Loop}}] (inner_box) {};
+    \end{scope}
+
+    \begin{scope}[on background layer]
+        \node[fill=outerblue, draw=accentblue, dotted, line width=1pt, rounded corners,
+              fit=(surrogates_box)(acq)(target)(inner_box)(r1)(r2), inner sep=25pt,
+              label={[accentblue, font=\sffamily\small]above:\textbf{Outer Loop: Candidate Selection}}] (outer_box) {};
+    \end{scope}
+
+    % ---------- ARROWS ----------
+    \draw[->, thick] (surrogates_box.south) -- (acq.north);
+    \draw[->, thick] (acq.east) -- node[above, font=\scriptsize] {$p^\star$} (target.west);
+    \draw[->, thick] (target.north) -- node[right, font=\scriptsize] {$c$} (inner_opt.south);
+    \draw[->, thick] (inner_opt.north) -- node[right, font=\scriptsize] {$u^\star$} (outcome.south);
+
+    \draw[->, thick] (outcome.west) --
+        node[above, font=\scriptsize, align=center] {update\\GPR2, GPC2}
+        (surrogates_box.east);
+
+    \draw[->, thick, dashed, gray!70, rounded corners=5pt]
+        (target.south) -- (r1) --
+        node[above, font=\scriptsize, pos=0.6] {update GPC1} (r2) --
+        (-3.9,-0.9) -- (gpc1.west);
+\end{tikzpicture}
+
+
 
 
 \subsection{Space-Filling Initialization}
@@ -275,22 +374,115 @@ Conversely, when optimising binary mixtures, the initial LHS points are drawn ov
 
 Once the initial candidates $\{c_1, \dots, c_{n_{\text{init}}}\}$—whether pure fluids or binary mixtures—are selected, we evaluate the property map $\mathcal{M}$ for each to form the initial chemical-property dataset $\mathcal{D}_{cp} = \{ (c_i, \mathcal{M}(c_i)) \}_{i=1}^{n_{\text{init}}}$, where $p_i = \mathcal{M}(c_i)$. As noted previously, evaluating the physical properties $\mathcal{M}$ is computationally inexpensive ($\phi_\mathcal{M} \ll \phi_\mathcal{T}$) compared to the full process simulation $\mathcal{T}$. This cost asymmetry allows us to effectively initialise the targeting surrogate ($\mathrm{GPR1}$) and the reachability classifier ($\mathrm{GPC1}$) over a diverse subset of the design space before executing the first expensive process evaluation.
 
+While $\mathcal{D}_{cp}$ cheaply initialises the targeting and reachability models, the process-scale surrogates—specifically the cycle efficiency model ($\mathrm{GPR2}$) and the validity classifier ($\mathrm{GPC2}$)—require a strict quota of $n_{\text{init}}$ evaluated chemicals from the expensive process simulator $\mathcal{T}$ before exploitation can begin. To guarantee this quota is met with maximally informative data, we implement two sequential safety 
+fallbacks.
 
-\hl{talk about space filling and include diagram showing how the spaces interact. pure fluid: $||c||_{1}=1$}
+First, if the initial LHS screening fails to realise enough distinct chemicals to satisfy the process-scale initialisation quota, we employ a geometric space-filling fallback in the continuous property space. We generate candidate targets within the operable region predicted by $\mathrm{GPC1}$ and select a batch using a greedy maximin distance strategy. This forces exploration into diverse, physically reachable corners of the property space without wasting computational budget on theoretically impossible domains.
+
+Second, these new property targets are passed to $\mathrm{GPR1}$ for chemical realisation. Because the underlying chemical space is discrete, the targeting stage may exhaust its evaluation budget without discovering a chemical strictly within the tolerance $r$ of the requested continuous targets. To prevent candidate starvation and ensure strict budget parity with single-stage baselines, we employ a "near-miss" top-up strategy. Any shortfall in the process-scale initialisation batch is filled by promoting the cheaply screened chemicals whose properties landed closest to the requested targets. This guarantees the expensive inner loop receives exactly $n_{\text{init}}$ diverse initial fluids to properly condition $\mathrm{GPR2}$ and $\mathrm{GPC2}$ before transitioning to the exploitation phase.
 
 
-\subsection{Targeting Surrogate (GPR1)}
-\label{sec:targeting}
+\begin{figure}[H]
+    \centering
+    \begin{tikzpicture}[font=\sffamily\small]
 
-The targeting stage identifies chemicals likely to match a desired property vector $p^\star \in \mathcal{P}$. To achieve this, we adopt a composite Bayesian Optimisation formulation. We first construct a multi-output Gaussian Process surrogate to model the underlying physical mapping between the chemical and property spaces, denoted as $\mathrm{GPR1}: \mathcal{C} \rightarrow \mathcal{P}$, trained on the set of previously evaluated tuples $\mathcal{D}_{cp} = \{ (c_i, \mathcal{M}(c_i)) \}_{i=1}^T$.
+    % ================= PANEL 1: CHEMICAL SPACE =================
+    \begin{axis}[
+        name=chem,
+        view={40}{22},
+        width=7.4cm, height=7.4cm,
+        axis lines=none,
+        xmin=-0.15, xmax=1.5, ymin=-0.15, ymax=1.5, zmin=-0.15, zmax=1.5,
+        title={\textbf{Chemical space} $\mathcal{C}$},
+    ]
 
-To quantify the proximity of a candidate chemical to the target—without violating the smooth, unconstrained prior assumptions of the Gaussian Process—we apply the Euclidean ($\ell_2$) distance directly to the surrogate's predicted posterior distribution. Let $d^\star = \min_{i \le T} \lVert \mathcal{M}(c_i) - p^\star \rVert_2$ be the minimum distance achieved by currently measured chemicals. The next chemical to evaluate is selected by maximising the Expected Improvement of this composite function (EI-CF):
+    % --- axes as arrows from the origin ---
+    \draw[-Stealth, thick, black!65] (axis cs:0,0,0) -- (axis cs:1.42,0,0)
+        node[anchor=north east, font=\scriptsize, black] {$x$};
+    \draw[-Stealth, thick, black!65] (axis cs:0,0,0) -- (axis cs:0,1.42,0)
+        node[anchor=north west, font=\scriptsize, black, yshift=10pt] {$y$};
+    \draw[-Stealth, thick, black!65] (axis cs:0,0,0) -- (axis cs:0,0,1.42)
+        node[anchor=south, font=\scriptsize, black] {$z$};
 
-$$c_{T+1} = \arg\max_{c \in \mathcal{C}} \mathbb{E}_{p(c) \sim \mathrm{GPR1}(c)}\!\left[\big(d^\star - \lVert p(c) - p^\star \rVert_2 \big)^+\right]$$
+    % --- unit markers on each axis ---
+    \draw[black!45] (axis cs:1,0,0) -- (axis cs:1,-0.05,0);
+    \draw[black!45] (axis cs:0,1,0) -- (axis cs:-0.05,1,0);
+    \draw[black!45] (axis cs:0,0,1) -- (axis cs:-0.05,0,1);
 
-Because the $\ell_2$ norm of a Gaussian vector yields a distribution lacking a closed-form analytic expression for Expected Improvement, the expectation in the acquisition function is estimated via Monte-Carlo sampling.
+    % --- simplex: the binary mixtures ---
+    \addplot3[fill=blue!12, draw=blue, thick]
+        coordinates {(1,0,0) (0,1,0) (0,0,1) (1,0,0)};
 
-For the acquisition optimisation, we employ gradient-based methods over a continuous simplex relaxation $\Delta^{n_c-1}$. The resulting continuous optimum is then projected onto the nearest unmeasured vertex (for pure fluids) or edge (for binary mixtures). This inverse targeting process repeats until the target is realised within a tolerance $r$ or the measurement budget is exhausted.
+    % --- pure fluids ---
+    \addplot3[only marks, mark=*, mark size=3pt, red]
+        coordinates {(1,0,0) (0,1,0) (0,0,1)};
+
+    % --- labels last, with opaque backing so nothing occludes them ---
+    \node[anchor=south, font=\scriptsize, fill=white, fill opacity=0.88,
+          text opacity=1, inner sep=1.5pt, rounded corners=1pt, xshift=30pt]
+        at (axis cs:1,0,0) {$e_1=(1,0,0)$};
+    \node[anchor=west, font=\scriptsize, fill=white, fill opacity=0.88,
+          text opacity=1, inner sep=1.5pt, rounded corners=1pt, xshift=5pt, yshift=-10pt]
+        at (axis cs:0,1,0) {$e_2=(0,1,0)$};
+    \node[anchor=south west, font=\scriptsize, fill=white, fill opacity=0.88,
+          text opacity=1, inner sep=1.5pt, rounded corners=1pt]
+        at (axis cs:0,0,1) {$e_3=(0,0,1)$};
+    \end{axis}
+
+    % ================= PANEL 2: PROPERTY SPACE =================
+    \begin{axis}[
+        name=prop,
+        at={($(chem.east)+(2.6cm,0)$)}, anchor=west,
+        view={40}{22},
+        width=7.4cm, height=7.4cm,
+        xlabel={$T_c$}, ylabel={$P_c$}, zlabel={$\rho_c$},
+        xmin=-0.1, xmax=1.15, ymin=-0.1, ymax=1.15, zmin=-0.1, zmax=1.15,
+        xtick=\empty, ytick=\empty, ztick=\empty,
+        title={\textbf{Property space} $\mathcal{P}$},
+    ]
+    % binary mixtures: edges of the image
+    \addplot3[thick, blue] coordinates {(0.15,0.85,0.30) (0.80,0.35,0.55)};
+    \addplot3[thick, blue] coordinates {(0.80,0.35,0.55) (0.45,0.20,0.92)};
+    \addplot3[thick, blue] coordinates {(0.45,0.20,0.92) (0.15,0.85,0.30)};
+
+    % measured properties of the pure fluids
+    \addplot3[only marks, mark=*, mark size=3pt, red]
+        coordinates {(0.15,0.85,0.30) (0.80,0.35,0.55) (0.45,0.20,0.92)};
+
+    \node[anchor=east,  font=\scriptsize] at (axis cs:0.15,0.85,0.30) {$\mathcal{M}(e_1)$};
+    \node[anchor=west,  font=\scriptsize] at (axis cs:0.80,0.35,0.55) {$\mathcal{M}(e_2)$};
+    \node[anchor=south, font=\scriptsize] at (axis cs:0.45,0.20,0.92) {$\mathcal{M}(e_3)$};
+    \end{axis}
+
+    % ================= MAP ARROW =================
+    \draw[->, very thick, gray!70, transform canvas={xshift=-10pt}]
+        ($(chem.east)+(0.35,0)$) --
+        node[above, font=\small] {$\mathcal{M}$}
+        node[below, font=\scriptsize, gray] {measurement}
+        ($(prop.west)-(0.35,0)$);
+
+    \end{tikzpicture}
+    \caption{The measurement map $\mathcal{M}$ from chemical space to property space, illustrated for $n_c=3$. In $\mathcal{C}$ (left), pure chemicals are one-hot vectors at the vertices of the unit cube and binary mixtures occupy the edges of the simplex spanning them. Under $\mathcal{M}$ (right), the vertices map to the measured properties of the corresponding fluids, and the image is an irregular subset of $\mathcal{P}$ whose shape is not known \emph{a priori}. Optimisation is conducted in $\mathcal{P}$, where performance varies smoothly, but only this reachable subset corresponds to real chemicals.}
+    \label{fig:measurement_map}
+\end{figure}
+
+
+
+
+
+\subsection{Targeting Surrogate (GPR1)}\label{sec:targeting}
+
+Given a property target p⋆∈Pp^\star \in \mathcal{P}, the targeting stage identifies a chemical cc whose measured properties land within a tolerance rr of p⋆p^\star. We frame this as maximising the negative distance: g(c)=−‖g(c) = -\lVert \mathcal{M}(c) - p^\star \rVert_2 in the property space. Rather than training a standard Bayesian Optimization surrogate directly on g(c)g(c)—which would require retraining from scratch whenever the target p^\starp^\star moves—we adopt a Composite BO formulation. We train a single multi-output Gaussian Process, \mathrm{GPR1}: \mathcal{C} \rightarrow \mathcal{P}\mathrm{GPR1}: \mathcal{C} \rightarrow \mathcal{P}, to model the underlying physical map \mathcal{M}\mathcal{M} using all prior lab-scale evaluations \mathcal{D}_{cp} = \{ (c_i, \mathcal{M}(c_i)) \}_{i=1}^T\mathcal{D}_{cp} = \{ (c_i, \mathcal{M}(c_i)) \}_{i=1}^T. The deterministic distance calculation is then applied directly to the surrogate's predictions, allowing one model to seamlessly serve shifting targets.
+
+Let $d^\star = \min_{i \le T} \lVert \mathcal{M}(c_i) - p^\star \rVert_2$ be the closest distance achieved so far. We select the next chemical by maximising the Expected Improvement of the composite function (EI-CF):$$c_{T+1} = \arg\max_{c \in \mathcal{C}} \; \mathbb{E}_{p(c) \sim \mathrm{GPR1}(c)}\!\left[\big(d^\star - \lVert p(c) - p^\star \rVert_2 \big)^+\right]$$Because the $\ell_2$ norm of a Gaussian vector lacks a closed-form analytic expression for Expected Improvement, this expectation is estimated using quasi-Monte Carlo sampling over the posterior property distribution.
+Each realisation of a target $p^\star$ operates as a short inner loop, executing the following steps until the target is reached (within radius $r$) or the target budget is exhausted:
+
+\begin{itemize}
+    \item Refit $\mathrm{GPR1}$ on all accumulated measurement pairs in $\mathcal{D}_{cp}$.
+    \item Maximise the EI-CF via multi-start gradient ascent over the continuous relaxed box $[0,1]^{n_c}$ to yield a continuous suggestion.
+    \item Project the continuous optimum to a physical chemical (Eq.~\eqref{eq:snap}). For pure fluids, we snap to the nearest unmeasured vertex. For binary mixtures, we fix the nearest base fluid, select the second fluid to maximise cosine similarity between our suggestion and connecting discrete edge, and snap the mole fraction onto that edge.
+    \item Screen the selected chemical (one lab-scale evaluation) and append the result to $\mathcal{D}_{cp}$. If the normalised distance to $p^\star$ is $\le r$, the target is realised and passed to the cycle simulator.
+\end{itemize}
 
 \subsection{Reachability Classifier (GPC1)}
 \label{sec:reachability}
@@ -317,7 +509,7 @@ The probability of process validity, $P_{\text{valid}}(p)$, is calculated using 
 \subsection{Nested Operating Condition Optimization (SCBO)}
 \label{sec:sysopt}
 
-Unlike the persistent outer-loop surrogates, optimisation of operating conditions $u = \{ p_\text{evap}, p_\text{cond}\}$ is handled by a transient Sub-region Constrained Bayesian Optimisation (SCBO) routine. For every fluid evaluation suggested by the outer loop, a fresh ensemble of four local GPs is constructed over the 2-D pressure space:
+Unlike the persistent outer-loop surrogates, optimisation of operating conditions $u = \{ p_\text{evap}, p_\text{cond}\}$ is handled by a transient Scalable Constrained Bayesian Optimisation (SCBO) \cite{eriksson2021scalable} routine. For every fluid evaluation suggested by the outer loop, a fresh ensemble of four local GPs is constructed over the 2-D pressure space:
 \begin{itemize}
     \item Objective GP: Models $\eta$ as a function of $u$.
     \item Constraint GPs (x3): Models feasibility boundaries for pressure ordering ($p_\text{cond} > p_\text{evap}$), source pinch margin and sink pinch margin.
@@ -383,14 +575,14 @@ Similarly, the pump work is defined as the thermal energy difference between pum
 \dot{W}_{pump} = \dot{m} (h^{in}_{pump}-h^{out}_{pump}),
 \end{equation}
 
-where $h^{in/out}_{pump}$ [J/g] denote the inlet and outlet turbine enthalpies. The latter is again calculated using an isentropic efficiency $\eta_{pump}$ [-]:
+where $h^{in/out}_{pump}$ [J/g] denote the inlet and outlet pump enthalpies. The latter is again calculated using an isentropic efficiency $\eta_{pump}$ [-]:
 
 \begin{equation}
 \label{pump_out}
 h^{out}_{pump} = h^{in}_{pump}- \frac{h^{in}_{pump}-\overline{h}^{out}_{pump}}{\eta_{pump}},
 \end{equation}
 
-where $\overline{h}^{out}_{pump}$ [J/g] denotes the isentropic expansion pump outlet enthalpy.
+where $\overline{h}^{out}_{pump}$ [J/g] denotes the isentropic compression pump outlet enthalpy.
 
 As with the evaporator, energy is balanced in the condenser as follows:
 
@@ -420,7 +612,11 @@ For pure fluids, targeting degrades to random selection due to one-hot encoding.
 
 ablation study: monte-carlo screen as opposed to using GPC1.
 
-pinch constraint set to $\Delta T_{min,evap} = 20\,^{\circ}\text{C}$, $\Delta T_{min,cond} = 10\,^{\circ}\text{C}$, matching Table 2 of \citet{chys2012potential} for the low-temperature heat source (an earlier draft used $\Delta T_{min} = 0$; superseded)
+pinch constraint set $\Delta T_{min} = 0$
+
+is evap equation wrong way round?
+
+negative prior mean
 
 
 \subsection{Fluid Mixtures}
@@ -430,6 +626,52 @@ pinch constraint set to $\Delta T_{min,evap} = 20\,^{\circ}\text{C}$, $\Delta T_
 \label{sec:conclusion}
 
 Limitations: lack of vapour-quality constraint for wet fluids that would be incompatible with real turbines
+
+We take the minimum triple pressure for mixtures as a heuristic
+
+\section{Ablations (to look at later)}
+Rounding up everything from the conversation, grouped by what they actually test:
+
+## Architectural (the headline claims)
+
+**One-stage vs two-stage** — the spine. Does the property-space indirection beat direct search over candidates? Paired, matched seeds/budgets. Currently confounded by the $T_c$-band prior.
+
+**Three arms on pures** — one-stage (one-hot + plain EI) vs forward-screened cEI (what your Step 8 actually does) vs inverse design (what the paper claims). You have exact ground truth here, so all three can be scored against the true optimum.
+
+**Exhaustive Phase 1** — measure all 61 fluids up front, replace GPR1 + GPC1 with exact nearest-neighbour lookup, discrete acquisition over known property points. Tests whether the targeting/realizability machinery earns its place when $\mathcal{M}$ is cheap and $N$ is enumerable. Predicted: it doesn't, for pures.
+
+**Pure vs mixture** — note this is *best-blend vs best-pure* on disjoint sets (composition clipped to $[0.05, 0.95]$), not restricted vs unrestricted.
+
+## Acquisition
+
+**cEI factor ablation** — hold budget and initialisation fixed, vary only the acquisition: full $\pi_{\text{sys}}\pi_{\text{real}}\text{EI}$ / drop $\pi_{\text{sys}}$ / drop $\pi_{\text{real}}$ / plain EI / random target selection. The random arm is the true null. This is what tests whether cEI earns its keep (the budget-split sweep does *not*).
+
+**Drop $\pi_{\text{real}}$ from Step 8 specifically** — vacuous when candidates are real by construction, and actively anti-exploratory (reverts to 0.5 in unexplored regions). Removing it should help.
+
+**Heuristic vs principled constrained EI** — your product form vs Gardner-style, plus calibration of the GPC probabilities (reliability diagrams, Platt/isotonic).
+
+## Representation
+
+**Input geometry** — one-hot (no geometry) vs learned embedding (LVGP/autoencoder) vs supplied descriptors $(T_c, P_c)$. Predicted ordering: supplied > learned > none, with learned dragged down by data scarcity.
+
+**Categorical/mixed kernel vs one-hot** — plus the equivalence proof (one-hot ARD Matérn ≡ a specific additive categorical kernel).
+
+**Discrete acquisition vs relax-and-snap** — measures wasted budget from incumbent collapse. The quantitative version: collision rate vs library size $N$ at fixed budget, showing where relax-and-snap stops being safe.
+
+## Cost and budget
+
+**Cost-ratio sweep** $\phi_\mathcal{T}/\phi_\mathcal{M}$ — the crossover ratio above which two-stage beats one-stage at equal total cost. This is the strongest general-framework result available to you, and it turns "why 10?" into the finding.
+
+Budget split sensitivity — `required\_valid\_init` vs `system\_budget`. Sensitivity study, *not* an ablation (the arms aren't comparable because cEI's quality depends on the initialisation you're starving it of). Bound below the GPC-degeneracy floor.
+
+**$T_c$-band prior 2×2** — {one-stage, two-stage} × {full pool, banded pool}. Turns your confound into a contribution; the interaction term is the interesting bit.
+
+## Validation (not ablations, but needed)
+
+**Kay's rule error** — compute true REFPROP mixture criticals where available, measure deviation from the linear average. Also: log the silent-fallback rate.
+
+**$\Delta T_{\min} = 0$ vs 5 K** — robustness check that the one-vs-two-stage conclusion survives a realistic pinch, and whether the *fluid ranking* shifts.
+
 
 \hl{Section for Gabriel}
 
@@ -452,13 +694,11 @@ The authors gratefully acknowledge funding from...
 
 \renewcommand\nomgroup[1]{%
   \item[\bfseries
-  \ifstrequal{#1}{A}{}{%
-  \ifstrequal{#1}{B}{Abbreviations}{%
-  \ifstrequal{#1}{C}{Greek variables}{%
-  \ifstrequal{#1}{D}{Latin variables}{%
-  \ifstrequal{#1}{E}{Script variables}{%
-  \ifstrequal{#1}{F}{Subscripts}{%
-  \ifstrequal{#1}{G}{Superscripts}{}}}}}}}%
+  \ifstrequal{#1}{R}{Roman variables}{%
+  \ifstrequal{#1}{A}{Abbreviations}{%
+  \ifstrequal{#1}{G}{Greek variables}{%
+  \ifstrequal{#1}{S}{Sets and spaces}{%
+  \ifstrequal{#1}{M}{Models}{}}}}}%
 ]}
 %----------------------------------------------
 
@@ -490,7 +730,7 @@ The authors gratefully acknowledge funding from...
 \nomenclature[R]{$p^\star$}{Target property vector proposed by the acquisition function}
 \nomenclature[R]{$q$}{Vapour quality}
 \nomenclature[R]{$r$}{Proximity tolerance for the chemical targeting stage}
-\nomenclature[R]{$u$}{Continuous vector of thermodynamic operating conditions (e.g., pressures, superheat)}
+\nomenclature[R]{$u$}{Continuous vector of thermodynamic operating conditions (here the evaporator and condenser pressures)}
 \nomenclature[R]{$z$}{Binary flag indicating physical reachability/targeting success}
 
 % --- Greek Symbols (Prefix: G) ---

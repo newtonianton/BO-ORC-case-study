@@ -28,6 +28,25 @@ def test_pure_critical_properties_heos():
     assert 4.0e6 < pc < 4.1e6
 
 
+def test_saturation_pressure_at_temperature_heos():
+    # R134a boils at ~247 K at 1 atm (101325 Pa); a known reference point.
+    p = thermo.saturation_pressure_at_temperature("R134a", 247.0, "HEOS", quality=0.0)
+    assert 0.9e5 < p < 1.1e5
+
+
+def test_saturation_pressure_monotonic_in_temperature():
+    # Saturation pressure increases with temperature -- a basic physical sanity check
+    # the SCBO bounds derivation (orc_bo.scbo._derive_pressure_bounds) relies on.
+    p_lo = thermo.saturation_pressure_at_temperature("R245fa", 300.0, "HEOS")
+    p_hi = thermo.saturation_pressure_at_temperature("R245fa", 350.0, "HEOS")
+    assert p_lo < p_hi
+
+
+def test_saturation_pressure_raises_outside_valid_range():
+    with pytest.raises(thermo.ThermoError):
+        thermo.saturation_pressure_at_temperature("R134a", 10.0, "HEOS")  # far below triple point
+
+
 def test_critical_properties_pure_passthrough():
     cfg = ThermoConfig(backend="HEOS")
     tc, pc = thermo.critical_properties("R134a", None, 1.0, cfg)
@@ -36,13 +55,29 @@ def test_critical_properties_pure_passthrough():
 
 
 def test_mixture_without_refprop_raises():
-    # No mixing-rule fallback exists: mixtures on a non-REFPROP backend must raise, and
-    # the failed attempt still counts as one screening call (cost accounting).
+    # No mixing-rule fallback exists: mixtures on a non-REFPROP backend must raise.
+    cfg = ThermoConfig(backend="HEOS")
+    with pytest.raises(RuntimeError):
+        thermo.critical_properties("R32", "R125", 0.5, cfg)
+
+
+def test_a_failed_screen_is_charged_and_reported():
+    # Cost policy (changed 2026-08-07): a screen is the ATTEMPT to characterise a chemical, so
+    # an attempt that comes back empty is still charged -- the lab effort was spent. A mixture
+    # on a non-REFPROP backend cannot be evaluated (no mixing-rule fallback), raises, and counts.
+    # The chemical is recorded either way, so a retry is free like any other repeat.
     thermo.reset_screen_count()
     cfg = ThermoConfig(backend="HEOS")
     with pytest.raises(RuntimeError):
         thermo.critical_properties("R32", "R125", 0.5, cfg)
-    assert thermo.screen_count() == 1
+    assert thermo.screen_count() == 1            # the attempt is billed
+    assert thermo.failed_screen_count() == 1     # and identifiable as a failure
+    with pytest.raises(RuntimeError):
+        thermo.critical_properties("R32", "R125", 0.5, cfg)
+    assert thermo.screen_count() == 1            # retrying the same pair is free
+    thermo.critical_properties("R134a", None, 1.0, cfg)
+    assert thermo.screen_count() == 2            # successful screen counts too
+    assert thermo.failed_screen_count() == 1
 
 
 @pytest.mark.refprop

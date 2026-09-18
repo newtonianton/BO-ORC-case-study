@@ -16,6 +16,7 @@ Key behaviors
 from __future__ import annotations
 
 import os
+import sys
 from functools import lru_cache
 from typing import List, Optional, Tuple
 
@@ -27,8 +28,11 @@ from .logging_setup import get_logger
 
 logger = get_logger(__name__)
 
-# Default REFPROP install directory on Windows (contains REFPRP64.dll and the fluid files).
-_DEFAULT_REFPROP_PATH = r"C:\Program Files (x86)\REFPROP"
+# Default REFPROP install directory. On Windows this is the standard installer location
+# (contains REFPRP64.dll and the fluid files). Elsewhere -- e.g. an HPC node, where REFPROP is
+# a librefprop.so built from the licensed FORTRAN source and installed under $HOME -- there is
+# no conventional location, so the default is empty and ORC_BO_REFPROP_PATH must supply it.
+_DEFAULT_REFPROP_PATH = r"C:\Program Files (x86)\REFPROP" if sys.platform == "win32" else ""
 
 
 def _configure_refprop() -> None:
@@ -54,21 +58,99 @@ _configure_refprop()
 # RuntimeError. These are the exceptions we treat as "property unavailable".
 ThermoError = (ValueError, RuntimeError)
 
-# Instrumentation: standalone property-screen calls (cost accounting). Every call to
-# :func:`critical_properties` is one lab-scale screening attempt, including ones whose result
-# is later rejected. Pipelines reset this at the start of Stage-1 targeting and read it after,
-# so it measures the two-stage screening count L used to charge the cost-weighted budget.
+# Instrumentation: property screens (cost accounting). A screen is *attempting to find out a
+# chemical's properties* -- so it is counted once per DISTINCT chemical, not once per call. The
+# pipelines re-look-up properties they already hold (e.g. realizing a Stage-1-screened fluid for
+# its SCBO run, or the nearest-fluid pick after inverse-design targeting); those repeats are
+# free, because the value is already in D_cp.
+#
+# FAILED attempts ARE counted (changed 2026-08-07). Asking REFPROP for a pair it has no mixing
+# model for still consumes lab effort, so it is billed; the chemical is recorded either way, so a
+# retry of the same failed pair is free like any other repeat. ``failed_screen_count`` reports
+# how many of the screens returned nothing, which is worth watching per arm: whichever pipeline
+# proposes more REFPROP-incompatible pairs now pays for it.
+#
+# Pipelines reset this before Stage-1 targeting and read it after, giving the screening count L.
 _SCREEN_COUNT: list = [0]
+_SCREENED: set = set()
+_SCREEN_FAILED: set = set()
+# Component PAIRS known to have no mixture model, keyed by (backend, pair). Whether a pair can
+# be evaluated is a property of the PAIR, not of the composition: Water|R114 fails at every x1.
+# A chemist who failed to characterise it at one composition would not pay to retry at seven
+# others, so the pair is charged once and further compositions of it are free. Without this the
+# targeting loop bills the same impossible pair repeatedly -- one smoke run hit Water|R114 at 8
+# compositions. The backend is part of the key because availability differs between them: a
+# mixture unevaluable on HEOS may be perfectly fine on REFPROP.
+_FAILED_PAIRS: set = set()
 
 
 def reset_screen_count() -> None:
-    """Reset the property-screen counter (call before a targeting phase)."""
+    """Reset the property-screen counter and the set of already-screened chemicals."""
     _SCREEN_COUNT[0] = 0
+    _SCREENED.clear()
+    _SCREEN_FAILED.clear()
+    _FAILED_PAIRS.clear()
+
+
+def _screen_key(fluid1: str, fluid2: Optional[str], x1: float) -> tuple:
+    """Canonical identity of one chemical, for screen counting.
+
+    Canonicalized by name order so ``(A, B, x)`` and ``(B, A, 1-x)`` -- the same physical
+    mixture -- coincide. Callers pass components in snapped ``(j1, j2)`` order (see
+    :func:`orc_bo.geometry.snap_selection`), and reversed orderings of one composition do occur
+    across proposals, so canonicalizing here is load-bearing, not defensive.
+    """
+    if fluid2 is None:
+        return (fluid1, None, None)
+    if fluid2 < fluid1:
+        return (fluid2, fluid1, round(1.0 - float(x1), 6))
+    return (fluid1, fluid2, round(float(x1), 6))
+
+
+def _mark_screened(fluid1: str, fluid2: Optional[str], x1: float) -> bool:
+    """Count this chemical if it has not been screened since the last reset.
+
+    Returns whether it was newly counted, so a caller can record a failure against the same
+    chemical exactly once.
+    """
+    key = _screen_key(fluid1, fluid2, x1)
+    if key in _SCREENED:
+        return False
+    _SCREENED.add(key)
+    _SCREEN_COUNT[0] += 1
+    return True
+
+
+def mark_screen(fluid1: str, fluid2: Optional[str] = None, x1: float = 1.0) -> None:
+    """Publicly register a property screen the pipeline performed outside this module.
+
+    Needed because :func:`orc_bo.pipelines.common.realize_candidate` reaches a PURE critical
+    point via :func:`pure_critical_properties` (HEOS), which does not pass through
+    :func:`critical_properties` and so would otherwise leave pure-mode screening uncounted and
+    unbilled.
+    """
+    _mark_screened(fluid1, fluid2, x1)
 
 
 def screen_count() -> int:
-    """Number of :func:`critical_properties` screening calls since the last reset."""
+    """Number of distinct chemicals screened since the last reset (failures included)."""
     return _SCREEN_COUNT[0]
+
+
+def failed_screen_count() -> int:
+    """How many of those screens returned no properties (e.g. no REFPROP mixing model)."""
+    return len(_SCREEN_FAILED)
+
+
+def _remember_dead_pair(pair_key: Optional[tuple]) -> None:
+    """Record a component pair the backend cannot model AT ALL.
+
+    Only for failures that are composition-independent -- the backend could not even load the
+    pair. A critical-point solve that fails at one mole fraction says nothing about the others
+    and must not land here, or one bad composition would blacklist a usable mixture.
+    """
+    if pair_key is not None:
+        _FAILED_PAIRS.add(pair_key)
 
 
 @lru_cache(maxsize=1)
@@ -160,6 +242,31 @@ def triple_pressure(fluid: str, backend: ThermoBackend = "REFPROP") -> float:
     return CP.PropsSI("ptriple", spec)
 
 
+def saturation_pressure_at_temperature(
+    wf: str, t_k: float, backend: ThermoBackend = "REFPROP", quality: float = 0.0
+) -> float:
+    """Saturation pressure [Pa] of ``wf`` at temperature ``t_k`` [K] and vapor ``quality``.
+
+    Works for pure fluids and mixtures alike, since it flashes the already-built
+    working-fluid string ``wf`` (pure name or REFPROP mixture spec) rather than looking up
+    per-component properties. ``quality=0`` (bubble point, the default) and ``quality=1``
+    (dew point) coincide for a pure fluid; for a mixture they differ by the glide.
+
+    Used to derive physically-motivated SCBO search bounds from the fixed ORC source/sink
+    temperatures (see :mod:`orc_bo.scbo`), as an alternative to the generic
+    triple-to-critical pressure range.
+
+    Raises
+    ------
+    ValueError, RuntimeError
+        When the backend cannot flash ``wf`` at ``t_k`` (e.g. ``t_k`` outside the fluid's
+        valid saturation range). Callers should catch :data:`ThermoError` and fall back.
+    """
+    state = make_abstract_state(wf, backend)
+    state.update(CP.QT_INPUTS, quality, t_k)
+    return state.p()
+
+
 def enthalpy_tp(fluid: str, t_k: float, p_pa: float, backend: ThermoBackend = "HEOS") -> float:
     """Return mass-specific enthalpy [J/kg] at temperature ``t_k`` and pressure ``p_pa``.
 
@@ -193,8 +300,9 @@ def critical_properties(
     Mixture critical points come from the REFPROP equation of state only. If REFPROP is
     unavailable or cannot evaluate the pair, the error **propagates** (there is no analytic
     mixing-rule fallback): a mixture the reference model cannot describe is treated as
-    unrealizable and skipped by the pipelines. The failed attempt still counts as one
-    lab-scale screen for cost accounting.
+    unrealizable and skipped by the pipelines. Only a *successful* evaluation counts as one
+    lab-scale screen for cost accounting; a failed attempt (the error propagates) yields no
+    usable screen and is free, mirroring the one-stage pipeline's free failed initializations.
 
     Parameters
     ----------
@@ -221,22 +329,59 @@ def critical_properties(
         When the backend cannot evaluate the fluid or mixture.
     """
     config = config or ThermoConfig()
-    _SCREEN_COUNT[0] += 1  # one lab-scale screening attempt (cost accounting)
     rp1 = refprop1 or fluid1
     rp2 = refprop2 or fluid2
 
-    if fluid2 is None:
-        return pure_critical_properties(rp1 if config.backend == "REFPROP" else fluid1, config.backend)
-
-    # Mixture: only the equation of state is acceptable. Use the AbstractState critical-point
-    # API (not PropsSI("Tcrit", ...), which routes through the single-fluid Props1SI path and
-    # cannot parse mixture strings, spuriously failing for every mixture).
-    if config.backend != "REFPROP" or not refprop_available():
+    # A pair already known to have no mixture model fails at every composition, so it is not
+    # re-billed: the run learned that the first time and would not pay to find out again.
+    pair_key = (config.backend, frozenset((fluid1, fluid2))) if fluid2 is not None else None
+    if pair_key is not None and pair_key in _FAILED_PAIRS:
         raise RuntimeError(
-            f"Mixture properties for {fluid1}/{fluid2} require REFPROP, which is unavailable"
+            f"Mixture properties for {fluid1}/{fluid2} are unavailable on "
+            f"{config.backend} (known-bad pair)"
         )
-    state = make_abstract_state(make_refprop_mixture_string(rp1, rp2, x1), "REFPROP")
-    return state.T_critical(), state.p_critical()
+
+    # Mark BEFORE attempting: the screen is the attempt to characterise the chemical, and an
+    # attempt that comes back empty still consumed lab effort. Marking first is what makes a
+    # failed lookup billable while keeping a retry of the same chemical free.
+    _mark_screened(fluid1, fluid2, x1)
+    try:
+        if fluid2 is None:
+            return pure_critical_properties(
+                rp1 if config.backend == "REFPROP" else fluid1, config.backend
+            )
+
+        # Mixture: only the equation of state is acceptable. Use the AbstractState critical-point
+        # API (not PropsSI("Tcrit", ...), which routes through the single-fluid Props1SI path and
+        # cannot parse mixture strings, spuriously failing for every mixture).
+        if config.backend != "REFPROP" or not refprop_available():
+            # The backend cannot do mixtures at all -- true for this pair at every composition.
+            _remember_dead_pair(pair_key)
+            raise RuntimeError(
+                f"Mixture properties for {fluid1}/{fluid2} require REFPROP, which is unavailable"
+            )
+
+        # TWO failures are possible here and they mean different things.
+        #
+        # (1) CONSTRUCTION fails ("Could not load these fluids: WATER|R114"). The backend has no
+        #     mixture model for the pair at all; it is dead at EVERY composition, so remember it
+        #     and stop paying to rediscover that.
+        # (2) The critical-point SOLVE fails after the state loaded fine. That is a numerical
+        #     failure at THIS composition, which says nothing about the pair elsewhere -- it must
+        #     NOT condemn the pair, or one bad x1 would blacklist a perfectly good mixture.
+        #
+        # There is no error code to separate them: CoolProp raises the same exception types for
+        # both. What distinguishes them is WHERE they are raised, so the construction gets its
+        # own try rather than relying on matching message text (which is not a stable contract).
+        try:
+            state = make_abstract_state(make_refprop_mixture_string(rp1, rp2, x1), "REFPROP")
+        except ThermoError:
+            _remember_dead_pair(pair_key)
+            raise
+        return (state.T_critical(), state.p_critical())
+    except ThermoError:
+        _SCREEN_FAILED.add(_screen_key(fluid1, fluid2, x1))
+        raise
 
 
 def make_refprop_mixture_string(fluid1: str, fluid2: str, x1: float) -> str:

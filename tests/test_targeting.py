@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import torch
 
+from orc_bo.config import AppConfig, load_config
 from orc_bo.targeting import (
     PropNormalizer,
     gpc_predict_proba,
@@ -12,6 +13,16 @@ from orc_bo.targeting import (
 )
 
 DTYPE = torch.double
+
+
+def test_step8_defaults_to_the_papers_inverse_design():
+    """The default Step-8 proposal must be the paper's method, not the forward-screening
+    ablation. ``bench/overnight`` -- the campaign behind every current figure -- silently
+    became an ablation campaign because this defaulted to "screen". Checked through
+    ``load_config`` as well, since only that path applies the ``ORC_BO_*`` overrides.
+    """
+    assert AppConfig().twostage.step8_proposal == "inverse"
+    assert load_config().twostage.step8_proposal == "inverse"
 
 
 def test_prop_normalizer_roundtrip():

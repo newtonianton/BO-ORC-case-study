@@ -44,3 +44,26 @@ def test_unknown_fluid_returns_penalty(simulator):
 def test_efficiency_within_physical_bounds(simulator):
     result = simulator.simulate("Propane", 18.0, 3.0)
     assert 0.0 <= result.eta <= simulator.orc.eta_max
+
+
+def test_recuperator_off_by_default(simulator):
+    assert simulator.orc.use_recuperator is False
+
+
+def test_recuperator_raises_efficiency():
+    """With the recuperator on, efficiency must be at least as high (strictly higher for a
+    fluid with superheated turbine exhaust). Note: with the full-profile pinch, the recuperator
+    changes the evaporator inlet (and, by the same heat, the condenser inlet), so the pinch
+    margins may shift too -- they are no longer recuperator-independent."""
+    from orc_bo.config import ORCConfig
+
+    base = ORCSimulator(orc=ORCConfig(use_recuperator=False), backend="HEOS")
+    recup = ORCSimulator(orc=ORCConfig(use_recuperator=True), backend="HEOS")
+    # Toluene at a feasible operating point: a dry fluid, superheated turbine exhaust ->
+    # real recuperator benefit.
+    p_evap, p_cond = 1.3, 0.1
+    r0 = base.simulate("Toluene", p_evap, p_cond)
+    r1 = recup.simulate("Toluene", p_evap, p_cond)
+    if r0.eta > 0:  # only compare where the base cycle is feasible
+        assert r1.eta >= r0.eta - 1e-9
+        assert r1.eta > r0.eta  # Toluene's exhaust is hot enough to give a real benefit

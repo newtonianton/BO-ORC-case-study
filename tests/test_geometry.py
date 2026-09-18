@@ -54,6 +54,33 @@ def test_snap_to_mixture_midpoint_is_balanced():
     assert 0.4 < x1 < 0.6
 
 
+def test_snap_to_mixture_realizes_what_was_requested():
+    """The realized blend must match the suggestion, not mirror it.
+
+    ``x1`` is the mole fraction of ``j1``, the vertex NEAREST the suggestion, so a suggestion
+    dominated by one fluid must realize as a blend dominated by that same fluid. Regression:
+    the projection (which runs 0 at j1 -> 1 at j2, i.e. distance travelled AWAY from j1) was
+    used directly as x1, so a request for 80% of fluid 0 was evaluated as 20% of fluid 0.
+    """
+    oh = _onehot(3)
+    for want, other in ((0.80, 0.20), (0.95, 0.05), (0.60, 0.40)):
+        pt = torch.tensor([want, other, 0.0], dtype=DTYPE)
+        j1, j2, x1 = snap_to_mixture(pt, oh, set())
+        assert j1 == 0 and j2 == 1
+        assert abs(x1 - want) < 0.02, f"requested {want:.2f} of fluid 0, realized {x1:.2f}"
+        assert x1 >= 0.5, "the nearest vertex must be the majority component"
+
+
+def test_snap_to_mixture_at_a_vertex_is_dominated_by_that_fluid():
+    """A suggestion sitting on a vertex realizes as (almost) that pure fluid, clipped to
+    ``MAX_MOLE_FRAC`` -- previously it came back as 5% of that fluid and 95% of another."""
+    oh = _onehot(3)
+    pt = oh[2].clone() * 0.99 + 0.001
+    j1, _, x1 = snap_to_mixture(pt, oh, set())
+    assert j1 == 2
+    assert x1 == MAX_MOLE_FRAC
+
+
 def test_snap_to_mixture_requires_two_components():
     oh = _onehot(1)
     try:

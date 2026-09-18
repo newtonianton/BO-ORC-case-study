@@ -172,7 +172,10 @@ def snap_to_mixture(
     Returns
     -------
     MixtureKey
-        ``(j1, j2, x1)`` with ``j2`` never ``None``.
+        ``(j1, j2, x1)`` with ``j2`` never ``None``. ``x1`` is the mole fraction of ``j1``,
+        the vertex nearest the suggestion, so it is always the MAJORITY component
+        (``x1 >= 0.5`` before clipping): a suggestion close to a vertex realizes as a blend
+        dominated by that vertex's fluid.
 
     Raises
     ------
@@ -208,8 +211,16 @@ def snap_to_mixture(
             continue
         edge_unit = edge_vec / edge_norm
         cosine_sim = float(torch.dot(v_suggest_unit, edge_unit).item())
+        # ``projection`` runs 0 at vertex j1 -> 1 at vertex j2: it measures how far the
+        # suggestion has travelled AWAY from j1. The returned ``x1`` is the mole fraction OF
+        # j1 (downstream: ``x1 * onehot[j1] + (1 - x1) * onehot[j2]``), so it is the
+        # COMPLEMENT of the projection. Using the projection directly mirrored every blend --
+        # a suggestion sitting on j1 realized as 95% j2 -- so the optimizer evaluated the
+        # opposite of whatever it asked for.
         projection = float(torch.dot(v_suggest, edge_vec).item()) / float(edge_norm ** 2)
-        x1 = snap_composition_to_threshold(projection, composition_threshold, min_frac, max_frac)
+        x1 = snap_composition_to_threshold(
+            1.0 - projection, composition_threshold, min_frac, max_frac
+        )
         candidates.append(
             {
                 "j2": j2,
@@ -246,6 +257,59 @@ def snap_to_vertex_novel(
     return int(torch.argmin(distances).item())
 
 
+def snap_to_mixture_descriptor(
+    x_suggestion: torch.Tensor,
+    feat_matrix: torch.Tensor,
+    evaluated: Set["MixtureKey"],
+    min_frac: float = MIN_MOLE_FRAC,
+    composition_threshold: float = DEFAULT_COMPOSITION_THRESHOLD,
+    grid_step: float = 0.05,
+) -> "MixtureKey":
+    """Mixture mode for a NON-orthonormal feature matrix (the descriptor representation).
+
+    :func:`snap_to_mixture`'s edge-cosine/projection heuristic assumes the vertices are the
+    orthonormal one-hot basis, which descriptor rows are not. So instead of a geometric
+    projection, enumerate a pool of realizable blends ``x1*feat[j1] + (1-x1)*feat[j2]`` over
+    every unordered pair and a composition grid, and return the one whose blended descriptor is
+    nearest the suggestion -- the direct "nearest realizable mixture in feature space". Novel
+    blends are preferred, mirroring the one-hot path's novelty guard.
+
+    ``grid_step`` (default 0.05) sets the composition resolution of the pool; values are snapped
+    to the ``composition_threshold`` grid on the way out, so the returned ``x1`` is grid-aligned
+    exactly as the one-hot path's is. The pool is ~(t_dim choose 2) x (1/grid_step) rows of a
+    small feature vector, so the nearest-neighbour is cheap.
+    """
+    t_dim = feat_matrix.shape[0]
+    max_frac = 1.0 - min_frac
+    grid = torch.arange(min_frac, max_frac + 1e-9, grid_step,
+                        device=feat_matrix.device, dtype=feat_matrix.dtype)
+    if grid.numel() == 0:
+        grid = torch.tensor([0.5], device=feat_matrix.device, dtype=feat_matrix.dtype)
+
+    # Build every (j1<j2, x1) blend as one (n_pair*n_grid, d) tensor, vectorised.
+    iu, ju = torch.triu_indices(t_dim, t_dim, offset=1)
+    a = feat_matrix[iu]                        # (n_pair, d)
+    b = feat_matrix[ju]                        # (n_pair, d)
+    g = grid.view(-1, 1, 1)                    # (n_grid, 1, 1)
+    blends = g * a.unsqueeze(0) + (1.0 - g) * b.unsqueeze(0)   # (n_grid, n_pair, d)
+    dists = torch.norm(blends - x_suggestion.view(1, 1, -1), dim=-1)  # (n_grid, n_pair)
+
+    order = torch.argsort(dists.flatten())
+    n_pair = a.shape[0]
+    fallback = None
+    for flat in order.tolist():
+        gi, pi = divmod(flat, n_pair)
+        j1, j2 = int(iu[pi]), int(ju[pi])
+        x1 = snap_composition_to_threshold(
+            float(grid[gi]), composition_threshold, min_frac, max_frac
+        )
+        if fallback is None:
+            fallback = (j1, j2, x1)
+        if is_composition_novel(j1, j2, x1, evaluated, composition_threshold):
+            return (j1, j2, x1)
+    return fallback
+
+
 def snap_selection(
     mode: str,
     x_suggestion: torch.Tensor,
@@ -253,6 +317,7 @@ def snap_selection(
     evaluated: Set["MixtureKey"],
     composition_threshold: float = DEFAULT_COMPOSITION_THRESHOLD,
     min_frac: float = MIN_MOLE_FRAC,
+    representation: str = "onehot",
 ) -> "MixtureKey":
     """Snap a continuous suggestion to a selection for the given mode.
 
@@ -261,9 +326,19 @@ def snap_selection(
     the two BO fluid spaces so pipelines can be written mode-agnostically. ``min_frac`` is the
     composition-clamp bound (a modeling choice bounding mixtures away from degenerate near-pure
     compositions), threaded from ``config.mixture.min_mole_frac``.
+
+    ``representation`` selects the mixture-snap geometry: ``"onehot"`` uses the edge-projection
+    heuristic (:func:`snap_to_mixture`), valid only for the orthonormal one-hot basis;
+    ``"descriptor"`` uses nearest-blend enumeration (:func:`snap_to_mixture_descriptor`). Pure
+    snapping is nearest-row for both and does not branch.
     """
     if mode == "pure":
         return (snap_to_vertex_novel(x_suggestion, onehot_tensor, evaluated), None, 1.0)
+    if representation == "descriptor":
+        return snap_to_mixture_descriptor(
+            x_suggestion, onehot_tensor, evaluated,
+            min_frac=min_frac, composition_threshold=composition_threshold,
+        )
     return snap_to_mixture(
         x_suggestion, onehot_tensor, evaluated,
         min_frac=min_frac, composition_threshold=composition_threshold,

@@ -52,9 +52,8 @@ from botorch.acquisition.analytic import LogExpectedImprovement
 from ..config import AppConfig
 from ..geometry import MixtureKey, format_mixture_name, mixture_key_canonical, snap_selection
 from ..logging_setup import get_logger
-from ..orc_model import ORCSimulator
-from ..scbo import optimize_operating_conditions_robust
 from ..seeding import base_seed, derive_seed
+from ..systems import System, build_system
 from ..targeting import (
     PropNormalizer,
     fit_target_gp,
@@ -74,13 +73,37 @@ from .common import (
     RunWriter,
     TKWARGS,
     format_run_header,
-    load_fluids,
-    realize_candidate,
+    initial_design,
 )
 
 logger = get_logger(__name__)
 
+# Historical constant, retained for external readers; the pipeline itself now takes the
+# property names from the active System (system.prop_names).
 PROP_NAMES = ("Tc", "Pc")
+
+
+def _resource_pot(config: AppConfig) -> float:
+    """Total resource for the run, in lab-scale units.
+
+    ``cost_budget`` is a count of process-scale evaluations, each costing ``process_cost``,
+    so the pot is their product -- the same total one-stage is given. One-stage spends it
+    entirely on simulations; two-stage spends part of it on property screens and therefore
+    performs fewer simulations, which is the trade being measured.
+    """
+    return (config.bo.cost_budget or 0.0) * config.bo.process_cost
+
+
+def _affords_simulation(writer: RunWriter, config: AppConfig) -> bool:
+    """Whether another process evaluation still fits in what is left of the resource.
+
+    Counts screens that have been performed but not yet billed, so a proposal cannot be
+    simulated on resource its own screening has already consumed.
+    """
+    if config.bo.cost_budget is None:
+        return True
+    spent = writer.cost + writer.pending_screen_cost()
+    return spent + config.bo.process_cost <= _resource_pot(config) + 1e-9
 
 
 @dataclass
@@ -144,6 +167,7 @@ def run_twostage(
     scbo_budget: Optional[int] = None,
     outdir: Path = Path("runs/twostage"),
     config: Optional[AppConfig] = None,
+    system: Optional[System] = None,
 ) -> TwoStageResult:
     """Run the two-stage pipeline and return a result summary.
 
@@ -170,18 +194,21 @@ def run_twostage(
         Best mixture found, its efficiency, and run statistics.
     """
     config = config or AppConfig()
+    system = system or build_system(config)   # the case study; ORC by default
     ts = config.twostage
     if scbo_budget is None:
         scbo_budget = ts.system_budget
-    threshold = config.mixture.composition_threshold
-    min_frac = config.mixture.min_mole_frac
     seed = base_seed()
     subdir = Path(outdir) / f"seed_{seed:03d}"
 
-    fluids = load_fluids(Path(csv_path))
+    fluids = system.load_library(Path(csv_path))
     t_dim = len(fluids)
-    onehot = torch.eye(t_dim, **TKWARGS)
-    simulator = ORCSimulator(orc=config.orc, backend=config.thermo.backend)
+    # GP feature matrix (row j = fluid j): identity for one-hot, the normalised descriptor
+    # matrix for the ablation. GPR1 maps this representation -> property space, so descriptors
+    # give it structure to generalise over instead of orthogonal corners. Named ``onehot`` for
+    # continuity with the many call sites that thread it; its width drives every derived bound.
+    onehot = system.feature_matrix(fluids, config)
+    simulator = system.make_simulator(config)
     logger.info(
         "Two-stage: %d fluids | n_init=%d n_targets=%d required_valid_init=%d radius_norm=%.3f "
         "gpc_max_rounds=%d scbo_budget=%d failure_allowance=%d scbo_max_retries=%d | backend=%s seed=%d",
@@ -193,138 +220,106 @@ def run_twostage(
     evaluated_mixtures: Set[MixtureKey] = set()
     metadata: List[MixtureKey] = []
     p_rows: List[List[float]] = []
+    # Chemicals whose properties came back, aligned row-for-row with p_rows/metadata.
+    screened: List[Candidate] = []
 
-    # ---- Stage 1, Step 1-5: initial LHS selections and their properties ----
+    # ---- Stage 1, Step 1-5: characterise the whole initial pool ----
+    # Both pipelines read the SAME pool from common.initial_design at a given seed. Two-stage
+    # screens all of it; one-stage takes the leading slice, so one-stage's chemicals are a
+    # strict SUBSET of these. The arms do not simulate the same fluids -- two-stage deliberately
+    # simulates fewer, having spent the difference on knowing more.
     thermo.reset_screen_count()  # count Stage-1 lab-scale screens for the cost-weighted budget
-    lhs = torch.tensor(qmc.LatinHypercube(d=t_dim, seed=seed).random(n=n_init), **TKWARGS)
-    for k in range(lhs.shape[0]):
-        j1, j2, x1 = snap_selection(mode, lhs[k], onehot, evaluated_mixtures, threshold, min_frac)
-        evaluated_mixtures.add((j1, j2, x1))
-        f1 = fluids[j1]
-        f2 = fluids[j2] if j2 is not None else None
-        try:
-            tc, pc = thermo.critical_properties(
-                f1.name, f2.name if f2 else None, x1, config.thermo,
-                refprop1=f1.refprop, refprop2=f2.refprop if f2 else None,
-            )
-        except thermo.ThermoError as exc:
-            # REFPROP cannot evaluate this pair (no mixing-rule fallback): skip the
-            # candidate. The failed attempt was still counted as one screen (cost).
-            logger.warning("Init screen failed for %s/%s x1=%.3f: %s",
-                           f1.name, f2.name if f2 else None, x1, exc)
+    # Screen the WHOLE pool -- n_take=None. This is two-stage's opening purchase of
+    # information: it characterises `n_screen_init` chemicals cheaply and will simulate only a
+    # small, well-spread subset of them. One-stage draws the leading slice of this same pool,
+    # so its chemicals are a strict subset of these.
+    init_design = initial_design(mode, fluids, onehot, config, seed, None, evaluated_mixtures,
+                                 realize=system.realize)
+    for cand in init_design:
+        # Register the property screen for this chemical through the system's measurement
+        # map (for ORC: thermo.critical_properties -- realize_candidate reached a PURE
+        # critical point through the HEOS path, which is not a screen, so ask explicitly;
+        # re-asking an already-known chemical is free, the counter keys on distinct
+        # chemicals). A failed measurement is still CHARGED -- lab effort was spent asking --
+        # but yields no properties, so the candidate is dropped.
+        props = system.measure((cand.j1, cand.j2, cand.x1), fluids, config)
+        if props is None:
+            logger.warning("Init screen failed for %s", cand.name)
             continue
-        metadata.append((j1, j2, x1))
-        p_rows.append([tc, pc])
+        screened.append(cand)
+        metadata.append((cand.j1, cand.j2, cand.x1))
+        p_rows.append([float(v) for v in props])
     if not p_rows:
         raise RuntimeError("No initial candidate could be screened; check the backend")
     p_real = torch.tensor(p_rows, **TKWARGS)
 
-    normalizer = PropNormalizer(PROP_NAMES)
+    normalizer = PropNormalizer(system.prop_names)
     normalizer.fit_from_real_points(p_real)
 
-    # Tc range for property targets. When use_tc_band is set, restrict targets to the operable
-    # band (a domain prior that excludes inoperable high-Tc fluids); otherwise targets span the
-    # full observed range, matching the one-stage pipeline's unrestricted fluid access. Pc
-    # always spans the observed range.
-    source_k = config.orc.t_in_source_c + 273.15
-    obs_tc_lo, obs_tc_hi = float(normalizer.bounds["lower"][0]), float(normalizer.bounds["upper"][0])
-    if ts.use_tc_band:
-        tc_lo = max(ts.tc_min_k if ts.tc_min_k is not None else source_k, obs_tc_lo)
-        tc_hi = min(ts.tc_max_k if ts.tc_max_k is not None else source_k + 200.0, obs_tc_hi)
-        if tc_hi <= tc_lo:
-            logger.warning("Operable Tc band collapsed; falling back to full observed Tc range")
-            tc_lo, tc_hi = obs_tc_lo, obs_tc_hi
-    else:
-        tc_lo, tc_hi = obs_tc_lo, obs_tc_hi
-    tc_band = (tc_lo, tc_hi)
-    pc_bounds = (float(normalizer.bounds["lower"][1]), float(normalizer.bounds["upper"][1]))
-    logger.info("Property-target Tc range: [%.1f, %.1f] K (band=%s, source %.1f K)",
-                tc_lo, tc_hi, "on" if ts.use_tc_band else "off", source_k)
+    # Target-sampling box in real property units. The system supplies it (the ORC
+    # implementation carries the historical Tc-band logic; the membrane spans the observed
+    # ranges), so the pipeline holds no property semantics of its own.
+    tc_band, pc_bounds = system.target_band(normalizer, config)
 
-    # Initial property targets: LHS within the (Tc, Pc) box.
+    # ---- Step 6 (phase TARGET): seed the reachability GPC -- for FREE ----
+    # Property targets are drawn and labelled reached/missed against the chemicals already
+    # screened above. No targeting run, so no additional property screens: with the pool in
+    # hand we already know which parts of property space are reachable, and paying to
+    # rediscover that would double-charge the same information.
     asked_targets_real = _sample_band(ts.n_property_targets, tc_band, pc_bounds, lhs=True, seed=seed)
-
-    metadata, p_real, evaluated_mixtures, _ = run_targeting(
-        asked_targets_real, metadata, p_real, normalizer, onehot, evaluated_mixtures,
-        fluids, config, radius=ts.radius_norm, budget_per_target=ts.target_budget, mode=mode,
-    )
-
-    # ---- Step 6 (phase TARGET): reachability-GPC space-filling until enough targets reached ----
-    normalizer.maybe_expand(p_real)
     flags, _, _ = success_mask(
         normalizer.to_norm(p_real, clip=False),
         normalizer.to_norm(asked_targets_real, clip=False), ts.radius_norm,
     )
-    # labels/num_valid track REACHABILITY (a target was reached), not validity (operability).
+    # labels track REACHABILITY (a target was reached), not validity (operability). Both
+    # classes need to be present or the GPC is a one-class classifier and undefined.
     labels = torch.tensor([[1.0 if f else 0.0] for f in flags], **TKWARGS)
     num_reached = int(sum(flags))
-    logger.info("[%s] initially reached %d of %d targets (need >= %d to skip space-filling)",
-                PHASE_TARGET, num_reached, len(asked_targets_real), ts.required_valid_init)
+    logger.info("[%s] %d of %d property targets reached by the %d screened chemicals",
+                PHASE_TARGET, num_reached, len(asked_targets_real), len(screened))
 
-    gpc_round = 0
-    while num_reached < ts.required_valid_init and gpc_round < ts.gpc_max_rounds:
-        gpc_round += 1
-        x_targets = normalizer.to_norm(asked_targets_real, clip=False)
-        # GPC1 (reachability, P_reach): P(a target here is reachable by some realizable
-        # mixture). Measured property points are included as positive examples.
-        x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)
-        gpc1_model, gpc1_lik = train_gpc(x_gpc, y_gpc, steps=ts.gpc_steps, lr=ts.gpc_lr)
-        # Refill candidates are drawn only from the operable Tc band, then normalized for the GPC.
-        candidates = normalizer.to_norm(
-            _sample_band(ts.gpc_candidates, tc_band, pc_bounds), clip=False
-        )
-        proba = gpc_predict_proba(gpc1_model, gpc1_lik, candidates)
-        reachable = candidates[proba >= ts.gpc_feasibility_threshold]
-        if reachable.numel() == 0:
-            logger.info("[%s] reachability GPC found no reachable region in round %d; stopping",
-                        PHASE_TARGET, gpc_round)
-            break
-        to_add = ts.required_valid_init - num_reached
-        new_targets_norm = greedy_maximin(x_targets, reachable, k=to_add) # fallback 1 if not enough valid candidates; from reachable points, successively pick point furthest away from everything already tried
-        new_targets_real = normalizer.to_real(new_targets_norm)
-
-        metadata, p_real, evaluated_mixtures, _ = run_targeting( # already have data, involve GPR1 onto GPC1 filtered property targets
-            new_targets_real, metadata, p_real, normalizer, onehot, evaluated_mixtures,
-            fluids, config, radius=ts.radius_norm, budget_per_target=ts.target_budget, mode=mode,
-        )
-        asked_targets_real = torch.cat([asked_targets_real, new_targets_real], dim=0)
-        normalizer.maybe_expand(p_real)
-        flags, _, _ = success_mask(
-            normalizer.to_norm(p_real, clip=False),
-            normalizer.to_norm(asked_targets_real, clip=False), ts.radius_norm,
-        )
-        labels = torch.tensor([[1.0 if f else 0.0] for f in flags], **TKWARGS)
-        num_reached = int(sum(flags))
-        logger.info("[%s] after round %d: reached %d of %d targets (need >= %d)",
-                    PHASE_TARGET, gpc_round, num_reached, len(asked_targets_real), ts.required_valid_init)
-
-    # ---- Cost-weighted budget: charge Stage-1 screening, split the remaining SCBO budget ----
+    # ---- Cost accounting: Stage-1 screening is already spent ----
+    # There is no up-front split of the resource any more. Screens performed DURING the run
+    # also come out of the pot, so how many simulations are affordable is not knowable before
+    # the run starts -- nothing may depend on a pre-computed count. Both phases below simply
+    # ask whether the next simulation still fits.
     n_lab = thermo.screen_count()
+    cost_offset = config.bo.lab_cost * n_lab if config.bo.cost_budget is not None else 0.0
     if config.bo.cost_budget is not None:
-        k_total = max(0, int(round(config.bo.cost_budget - config.bo.lab_cost * n_lab)))
-        step7_budget = min(ts.required_valid_init, k_total) # if upfront screening tax so high you don't have enough to evaluate the initial fluids, just use whatever is left
-        step8_budget = k_total - step7_budget
-        cost_offset = config.bo.lab_cost * n_lab
-        logger.info("Cost budget %.1f: L=%d screens (cost %.1f) -> SCBO K=%d (Step7 %d + Step8 %d)",
-                    config.bo.cost_budget, n_lab, cost_offset, k_total, step7_budget, step8_budget)
-    else:
-        step7_budget, step8_budget, cost_offset = ts.required_valid_init, scbo_budget, 0.0
+        logger.info("Resource pot %.1f units (%.1f evals x %.0f); Stage-1 L=%d screens "
+                    "already spent (%.1f units)",
+                    _resource_pot(config), config.bo.cost_budget, config.bo.process_cost,
+                    n_lab, cost_offset)
 
-    # ---- Step 7 (phase INIT): SCBO on the earliest satisfied targets' realized mixtures ----
-    _, success_rows, _ = success_mask(
-        normalizer.to_norm(p_real, clip=False),
-        normalizer.to_norm(asked_targets_real, clip=False), ts.radius_norm,
-    )
-    realized_ids = sorted({row for ok, row in zip(flags, success_rows) if ok and row >= 0})
-    # Step-7 near-miss fill: if fewer targets were reached within radius than the init budget,
-    # top up with the closest realized fluids (by property distance) so the init phase always
-    # spends its budget (keeps the two-stage cost matched to one-stage). I.e. If greedy_maximin + GPR1 fails, rank evaluated targets by distance to targets and add best "near-misses".
-    if len(realized_ids) < step7_budget:
-        p_norm_all = normalizer.to_norm(p_real, clip=False)
-        tgt_norm = normalizer.to_norm(asked_targets_real, clip=False)
-        dmin = torch.cdist(p_norm_all, tgt_norm).min(dim=1).values
-        extra = [i for i in torch.argsort(dmin).tolist() if i not in realized_ids]
-        realized_ids = realized_ids + extra[: step7_budget - len(realized_ids)]
+    # ---- Step 7 (phase INIT): simulate a SUBSET of the screened chemicals ----
+    n_sim_init = min(ts.required_valid_init, len(screened))
+    if ts.init_selection == "nested":
+        # Equal-start ablation: simulate the FIRST n_sim_init pool chemicals -- the exact
+        # set one-stage simulates at the same n_init (the shared pool nests, so the slices
+        # coincide). Both arms' INIT phases are then identical by construction; any
+        # post-init divergence is the value of the screens + property-space machinery.
+        init_cands: List[Candidate] = list(screened[:n_sim_init])
+        logger.info("[%s] simulating the first %d of %d screened chemicals (nested / "
+                    "equal-start)", PHASE_INIT, len(init_cands), len(screened))
+    else:
+        # "maximin" (historical default): with the properties of `n_screen_init` chemicals
+        # in hand, spend the few affordable simulations on a set that COVERS property space
+        # rather than on wherever the random draw happened to land -- coverage for the GPs,
+        # at the price of a lower-quality initial incumbent.
+        p_norm_screened = normalizer.to_norm(p_real, clip=False)
+        chosen_pts = greedy_maximin(None, p_norm_screened, k=n_sim_init)
+        # Map the chosen property points back to their chemicals (nearest row, each once).
+        init_cands = []
+        taken: Set[int] = set()
+        for pt in chosen_pts:
+            d = torch.norm(p_norm_screened - pt.unsqueeze(0), dim=-1)
+            for idx in torch.argsort(d).tolist():
+                if idx not in taken:
+                    taken.add(idx)
+                    init_cands.append(screened[idx])
+                    break
+        logger.info("[%s] simulating %d of %d screened chemicals (maximin spread in "
+                    "property space)", PHASE_INIT, len(init_cands), len(screened))
 
     best_eta = -float("inf")
     best_name = "(none)"
@@ -340,20 +335,21 @@ def run_twostage(
     scbo_keys: Set[MixtureKey] = set()
     header = format_run_header(config, stage="twostage", mode=mode, seed=seed,
                                n_init=n_init, scbo_budget=scbo_budget)
-    with RunWriter(subdir, header=header, cost_offset=cost_offset) as writer:
+    with RunWriter(subdir, header=header, cost_offset=cost_offset,
+                   process_cost=config.bo.process_cost,
+                   lab_cost=config.bo.lab_cost,
+                   prop_cols=system.prop_cols, op_cols=system.op_cols) as writer:
         order = 0
-        for idx in realized_ids[: step7_budget]:
-            j1, j2, x1 = metadata[idx]
-            cand = realize_candidate(mode, j1, j2, x1, fluids, onehot, config)
-            if cand is None:
-                continue
-            eta, p_evap, p_cond = optimize_operating_conditions_robust(
-                cand.wf, cand.pc, cand.ptriple, simulator, config.bo
-            )
+        for cand in init_cands:
+            if not _affords_simulation(writer, config):
+                logger.info("[%s] resource exhausted before the initial design was finished "
+                            "(%.1f spent)", PHASE_INIT, writer.cost)
+                break
+            eta, *op_point = system.inner_optimize(cand, simulator, config.bo)
             order += 1
             n_scbo += 1
-            scbo_keys.add(mixture_key_canonical(j1, j2, x1))
-            writer.record(PHASE_INIT, order, mode, cand, eta, p_evap, p_cond)
+            scbo_keys.add(mixture_key_canonical(cand.j1, cand.j2, cand.x1))
+            writer.record(PHASE_INIT, order, mode, cand, eta, *op_point)
             scbo_props.append([cand.tc, cand.pc])
             scbo_eta.append(eta)
             logger.info("[%s %d] %s: eta=%.5f", PHASE_INIT, order, cand.name, eta)
@@ -364,24 +360,48 @@ def run_twostage(
         best_eta, best_name, order = _exploitation_loop(
             writer, order, fluids, onehot, scbo_keys, evaluated_mixtures, metadata, p_real,
             normalizer, asked_targets_real, labels, simulator, config, best_eta, best_name,
-            scbo_props, scbo_eta, system_budget=step8_budget, mode=mode,
+            scbo_props, scbo_eta, system_budget=scbo_budget, mode=mode, system=system,
         )
+        # Bill any screens performed after the last recorded row -- a proposal that was
+        # screened but never simulated because the resource ran out. Spending them and
+        # stopping is the honest accounting: the screening was really performed.
+        trailing = writer.flush_screens()
+        if trailing:
+            writer.write_note(
+                f"trailing_screens: {trailing} property screens were performed after the "
+                "final evaluation and paid for without buying a simulation")
         # True total spend (the cost column cannot show trailing non-SCBO charges).
         writer.write_note(f"total cost spent: {writer.cost:.1f}")
-        writer.write_note(simulator.carnot_report())
-        writer.write_note(simulator.backend_failure_report())
+        # The deprecation warning is logged at Step-8 entry, but the benchmark runner discards
+        # worker logs, so record it where it survives in the results tree instead.
+        if ts.step8_proposal != "inverse":
+            writer.write_note(
+                f"WARNING step8_proposal={ts.step8_proposal}: DEPRECATED forward-screening "
+                "ablation, not the paper's inverse design. Near-equimolar candidate pool; "
+                "its property screens are neither counted below nor charged."
+            )
+        writer.write_note(f"n_lab_screens: {n_lab}")  # Stage-1 screen count, for cost re-pricing
+        # PROPERTY screens performed *during* Steps 7-8, i.e. after n_lab was taken. These are
+        # the ones the `screens` column attributes per evaluation; the total is written here so
+        # a run can be sanity-checked without re-reading the CSV. `step8_proposal=inverse`
+        # charges them (they are already in the cost column); the forward-screening strategy
+        # (`step8_proposal=screen`) does not, so re-pricing that arm must add them back.
+        writer.write_note(f"n_loop_screens: {thermo.screen_count() - n_lab}")
+        for note in system.reports(simulator):
+            writer.write_note(note)
 
     result = TwoStageResult(
         best_name=best_name,
-        best_eta=best_eta if best_eta > -float("inf") else simulator.orc.infeasible_penalty,
+        best_eta=(best_eta if best_eta > -float("inf")
+                  else system.infeasible_penalty(simulator)),
         n_scbo=n_scbo,
         n_targets_satisfied=num_reached,
         outdir=subdir,
     )
     logger.info("Two-stage complete: best %s eta=%.5f -> %s",
                 result.best_name, result.best_eta, subdir)
-    logger.info("Backend coverage: %s", simulator.backend_failure_report())
-    logger.info("%s", simulator.carnot_report())
+    for note in system.reports(simulator):
+        logger.info("%s", note)
     return result
 
 
@@ -397,7 +417,7 @@ def _exploitation_loop(
     normalizer: PropNormalizer,
     asked_targets_real: torch.Tensor,
     labels: torch.Tensor,
-    simulator: ORCSimulator,
+    simulator,
     config: AppConfig,
     best_eta: float,
     best_name: str,
@@ -406,6 +426,7 @@ def _exploitation_loop(
     system_budget: int,
     mode: str = "mixture",
     n_screen: int = 64,
+    system: Optional[System] = None,
 ) -> tuple[float, str, int]:
     """Step-8 probability-weighted cEI exploitation loop.
 
@@ -421,52 +442,83 @@ def _exploitation_loop(
 
     Two proposal strategies (``config.twostage.step8_proposal``; ablation pair):
 
-    * ``"screen"``  - Monte-Carlo screen: sample chemical space, snap/realize, score the
-      cEI at the candidates' actual properties, take the argmax
-      (:func:`_propose_by_cei`).
-    * ``"inverse"`` - theoretical inverse design: maximize the cEI over property space to
-      get a target ``p*``, realize it via Stage-1 targeting, and SCBO the closest realized
-      fluid (:func:`_propose_by_inverse_design`). Extra screens are charged to the cost
-      budget, and each ``p*`` outcome becomes a new reachability label, so the GPC is
-      retrained every iteration.
+    * ``"inverse"`` - **the method, and the default.** Inverse design: maximize the cEI over
+      property space to get a target ``p*``, realize it via Stage-1 targeting, and SCBO the
+      closest realized fluid (:func:`_propose_by_inverse_design`). Extra property screens are
+      charged to the cost budget, and each ``p*`` outcome becomes a new reachability label, so
+      the GPC is retrained every iteration.
+    * ``"screen"``  - **DEPRECATED, ablation only.** Forward screening: Monte-Carlo sample
+      chemical space, snap/realize, score the cEI at the candidates' actual properties, take
+      the argmax (:func:`_propose_by_cei`). Retained so ``bench/overnight`` stays reproducible.
+      As implemented it is not a like-for-like ablation: its candidate pool collapses to
+      near-equimolar blends, and its ~2 900 property screens per run are neither counted nor
+      charged. See :func:`_propose_by_cei`.
 
-    Stops after ``system_budget`` proposals or ``failure_allowance`` consecutive invalid
-    (no feasible operating point) evaluations; ``failure_allowance <= 0`` disables early
-    stopping so the full budget is always spent (budget-matched comparison).
+    Stops when the remaining resource no longer covers another process evaluation, or after
+    ``failure_allowance`` consecutive invalid (no feasible operating point) evaluations;
+    ``failure_allowance <= 0`` disables the latter so the resource is always spent in full.
+    ``system_budget`` is only a fallback iteration cap for runs configured without a cost
+    budget -- when one is set, the stop is purely a function of what is left in the pot.
     """
     ts = config.twostage
-    if labels.sum() <= 0:
-        logger.info("[%s] no reached targets to train the reachability GPC; skipping", PHASE_OPT)
+    if system is None:
+        system = build_system(config)
+    # GPC1 needs both classes present. Judge that on the FULL training set, not on the asked
+    # targets alone: `_reachability_training_set` adds every measured property point as a
+    # positive, so unreached targets (negatives) plus measured points (positives) is already a
+    # well-posed two-class problem. Testing `labels.sum() <= 0` instead would skip Step 8
+    # entirely whenever no target happened to be reached -- which is the NORMAL case at small
+    # `radius_norm` (at 0.03 only ~4% of property space is within radius of a screened point,
+    # so most seeds reach nothing) and would silently reduce two-stage to its initial batch.
+    x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)
+    if float(y_gpc.min()) == float(y_gpc.max()):
+        logger.info("[%s] reachability labels are single-class; skipping Step 8", PHASE_OPT)
         return best_eta, best_name, order
     inverse = ts.step8_proposal == "inverse"
+    if not inverse:
+        # Surface the caveat in the run log, so a results tree carries it even when the
+        # config header alone is read. See _propose_by_cei for the two handicaps.
+        logger.warning(
+            "[%s] step8_proposal=%r is the DEPRECATED forward-screening ablation, not the "
+            "paper's inverse design. Its candidate pool is near-equimolar only, and its "
+            "property screens are neither counted in n_lab_screens nor charged.",
+            PHASE_OPT, ts.step8_proposal,
+        )
 
-    # GPC1 (reachability, P_reach): asked targets + measured positives.
-    x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)
+    # GPC1 (reachability, P_reach): asked targets + measured positives. The training set was
+    # already built above for the single-class check, so reuse it rather than rebuilding.
     gpc1_model, gpc1_lik = train_gpc(x_gpc, y_gpc, steps=ts.gpc_steps, lr=ts.gpc_lr)
 
     budget = system_budget
     failures = 0
-    while budget > 0 and (ts.failure_allowance <= 0 or failures < ts.failure_allowance):
-        # Inverse mode charges extra screening cost mid-loop: stop as soon as another
-        # whole SCBO evaluation no longer fits inside the cost budget.
-        if (inverse and config.bo.cost_budget is not None
-                and writer.cost + 1.0 > config.bo.cost_budget + 1e-9):
-            logger.info("[%s] cost budget exhausted (%.2f spent); stopping", PHASE_OPT, writer.cost)
+    while ts.failure_allowance <= 0 or failures < ts.failure_allowance:
+        # Resource-driven stop: screens charged mid-loop shrink what is left, so the number of
+        # affordable simulations is only knowable now, not up front. ``system_budget`` is the
+        # fallback iteration cap for runs with no cost budget at all.
+        if config.bo.cost_budget is not None:
+            if not _affords_simulation(writer, config):
+                logger.info("[%s] resource exhausted (%.2f of %.1f spent); stopping",
+                            PHASE_OPT, writer.cost, _resource_pot(config))
+                break
+        elif budget <= 0:
             break
         # (Re)train GPC2 (validity, P_valid) and GPR2 (efficiency) from accumulated outcomes.
         gpc2_model = gpc2_lik = gpr2 = None
         if scbo_props:
             props_t = normalizer.to_norm(torch.tensor(scbo_props, **TKWARGS), clip=True)
-            valid = [e > 0 for e in scbo_eta]  # validity: a feasible operating point exists
+            # validity: a feasible operating point exists. The predicate is the system's
+            # (ORC: eta > 0; membrane: eta above its infeasibility sentinel, since feasible
+            # objectives there can be negative).
+            valid = [system.is_valid(e) for e in scbo_eta]
             # GPC2 (validity) is applied whenever trainable — it needs both a valid and an
             # invalid example present (a one-class classifier is undefined).
             if any(valid) and not all(valid):
                 y_valid = torch.tensor([[1.0 if v else 0.0] for v in valid], **TKWARGS)
                 gpc2_model, gpc2_lik = train_gpc(props_t, y_valid, steps=ts.gpc_steps,
                                              lr=ts.gpc_lr, prior_mean=ts.validity_prior_mean)
-            # GPR2 (efficiency GP) for the EI base — VALID outcomes only (eta > 0). The
-            # infeasible penalty is a sentinel, not an efficiency, and would corrupt the fit.
-            valid_pts = [(p, e) for p, e in zip(scbo_props, scbo_eta) if e > 0]
+            # GPR2 (efficiency GP) for the EI base — VALID outcomes only. The infeasible
+            # penalty is a sentinel, not an efficiency, and would corrupt the fit.
+            valid_pts = [(p, e) for p, e in zip(scbo_props, scbo_eta) if system.is_valid(e)]
             if len(valid_pts) >= 3:
                 props_valid = normalizer.to_norm(
                     torch.tensor([p for p, _ in valid_pts], **TKWARGS), clip=True)
@@ -476,7 +528,7 @@ def _exploitation_loop(
             chosen, asked_targets_real, labels, metadata, p_real = _propose_by_inverse_design(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, evaluated_mixtures, metadata, p_real, asked_targets_real, labels,
-                normalizer, config, mode, writer,
+                normalizer, config, mode, writer, system=system,
             )
             # Theoretical loop: the new target's outcome is a fresh reachability label, so
             # retrain GPC1 for the next iteration.
@@ -485,22 +537,29 @@ def _exploitation_loop(
         else:
             chosen = _propose_by_cei(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
-                scbo_keys, normalizer, config, mode, n_screen,
+                scbo_keys, normalizer, config, mode, n_screen, system=system,
             )
         if chosen is None:
             logger.info("[%s] no novel candidate could be realized; stopping", PHASE_OPT)
             break
 
-        eta, p_evap, p_cond = optimize_operating_conditions_robust(
-            chosen.wf, chosen.pc, chosen.ptriple, simulator, config.bo
-        )
+        # Proposing may itself have screened new chemicals. If paying for them leaves too
+        # little for the simulation they were meant to enable, bill them and stop -- the
+        # screening really happened, so it is charged rather than quietly forgiven.
+        if not _affords_simulation(writer, config):
+            spent = writer.flush_screens()
+            logger.info("[%s] proposal screened %d chemical(s) but no resource remains for a "
+                        "simulation (%.2f spent); stopping", PHASE_OPT, spent, writer.cost)
+            break
+
+        eta, *op_point = system.inner_optimize(chosen, simulator, config.bo)
         order += 1
         budget -= 1
-        writer.record(PHASE_OPT, order, mode, chosen, eta, p_evap, p_cond)
+        writer.record(PHASE_OPT, order, mode, chosen, eta, *op_point)
         scbo_props.append([chosen.tc, chosen.pc]) # outcome goes back into next iteration
         scbo_eta.append(eta)
         logger.info("[%s %d] %s: eta=%.5f", PHASE_OPT, order, chosen.name, eta)
-        if eta > 0:
+        if system.is_valid(eta):
             failures = 0
             if eta > best_eta:
                 best_eta, best_name = eta, chosen.name
@@ -530,6 +589,7 @@ def _propose_by_inverse_design(
     mode: str,
     writer: RunWriter,
     n_grid: int = 8192,
+    system: Optional[System] = None,
 ) -> tuple[Optional[Candidate], torch.Tensor, torch.Tensor, List[MixtureKey], torch.Tensor]:
     """Theoretical inverse design: maximize the cEI over property space, then realize.
 
@@ -538,21 +598,24 @@ def _propose_by_inverse_design(
     a dense Sobol grid (the space is 2-D, so a dense screen is effectively exact). The
     Stage-1 targeting machinery then
     drives fluids toward ``p*``, and the SCBO candidate is the realized fluid closest to
-    ``p*`` that has not been SCBO'd yet. The extra property screens are charged to the cost
-    budget via ``writer.add_cost``, and the realization outcome (reached within radius or
-    not) is appended as a new reachability label.
+    ``p*`` that has not been SCBO'd yet. The extra property screens are billed by
+    :class:`RunWriter` (once per newly screened chemical, at the next recorded row or the
+    end-of-run flush), and the realization outcome (reached within radius or not) is appended
+    as a new reachability label.
 
     Returns ``(candidate_or_None, asked_targets_real, labels, metadata, p_real)`` with the
     target/label/measurement sets grown by this proposal.
     """
     ts = config.twostage
+    if system is None:
+        system = build_system(config)
 
     # p* = argmax of the property-space cEI on a dense Sobol grid over [0, 1]^2.
     grid = SobolEngine(dimension=2, scramble=True, seed=derive_seed(8001)).draw(n_grid).to(**TKWARGS)
     score = gpc_predict_proba(gpc1_model, gpc1_lik, grid)  # GPC1: P_reach
     if gpc2_model is not None:
         score = score * gpc_predict_proba(gpc2_model, gpc2_lik, grid)  # GPC2: P_valid
-    if gpr2 is not None and best_eta > 0.0:  # GPR2: EI
+    if gpr2 is not None and system.is_valid(best_eta):  # GPR2: EI
         try:
             ei = LogExpectedImprovement(gpr2, best_f=best_eta)
             with torch.no_grad():
@@ -561,14 +624,15 @@ def _propose_by_inverse_design(
             logger.debug("EI term skipped in inverse design: %s", exc)
     p_star_real = normalizer.to_real(grid[int(torch.argmax(score).item())].unsqueeze(0))
 
-    # Realize p* with the targeting machinery; charge the extra screens to the cost budget.
-    n0 = thermo.screen_count()
+    # Realize p* with the targeting machinery. The property screens it performs are NOT
+    # charged here: RunWriter bills every newly screened chemical exactly once, through the
+    # per-row `screens` delta (or the end-of-run flush if the run stops first). Charging here
+    # as well would bill the same chemical twice.
     metadata, p_real, evaluated_mixtures, results = run_targeting(
         p_star_real, metadata, p_real, normalizer, onehot, evaluated_mixtures,
         fluids, config, radius=ts.radius_norm, budget_per_target=ts.target_budget, mode=mode,
+        measure=lambda sel: system.measure(sel, fluids, config),
     )
-    if config.bo.cost_budget is not None:
-        writer.add_cost(config.bo.lab_cost * (thermo.screen_count() - n0))
 
     # The realization outcome is a new reachability label for GPC1.
     reached = bool(results and results[0]["success"])
@@ -576,8 +640,9 @@ def _propose_by_inverse_design(
     labels = torch.cat(
         [labels, torch.tensor([[1.0 if reached else 0.0]], **TKWARGS)], dim=0
     )
-    logger.info("[%s] inverse-design target (Tc=%.1f K, Pc=%.2e Pa) %s",
-                PHASE_OPT, float(p_star_real[0, 0]), float(p_star_real[0, 1]),
+    logger.info("[%s] inverse-design target (%s=%.4g, %s=%.4g) %s",
+                PHASE_OPT, system.prop_names[0], float(p_star_real[0, 0]),
+                system.prop_names[1], float(p_star_real[0, 1]),
                 "reached" if reached else "missed")
 
     # Candidate: nearest realized fluid to p* (normalized) not yet SCBO'd.
@@ -588,7 +653,7 @@ def _propose_by_inverse_design(
         key = mixture_key_canonical(*metadata[row])
         if key in scbo_keys:
             continue
-        cand = realize_candidate(mode, *metadata[row], fluids, onehot, config)
+        cand = system.realize(mode, *metadata[row], fluids, onehot, config)
         if cand is not None:
             scbo_keys.add(key)
             return cand, asked_targets_real, labels, metadata, p_real
@@ -609,26 +674,45 @@ def _propose_by_cei(
     config: AppConfig,
     mode: str,
     n_screen: int,
+    system: Optional[System] = None,
 ) -> Optional[Candidate]:
-    """Screen candidates not yet SCBO-evaluated; pick max of ``EI x P_reach x P_valid``
-    (GPR2 x GPC1 x GPC2).
+    """**DEPRECATED (ablation only)** -- the method is :func:`_propose_by_inverse_design`.
+
+    Forward screening: screen candidates not yet SCBO-evaluated; pick max of
+    ``EI x P_reach x P_valid`` (GPR2 x GPC1 x GPC2).
 
     Novelty is judged against ``scbo_keys`` (fluids already SCBO'd), not the full targeting
     set, so a fluid screened cheaply in Stage 1 but never run is still a valid proposal.
+
+    Two known handicaps make this arm *not* a like-for-like ablation as written:
+
+    1. ``torch.rand(n_screen, n_c)`` + snapping collapses every candidate to a near-equimolar
+       blend (the top two of ``n_c`` uniform draws are nearly equal), so an 80/20 mixture can
+       never enter the pool -- while eta varies by a median 2.16 pp across the compositions of
+       a single fluid pair.
+    2. Every realized candidate costs a property screen (~64 per proposal, ~2 900 per run);
+       none is counted in ``n_lab_screens`` or charged, whereas inverse design pays for its ~3.
+
+    Retained so ``bench/overnight`` remains reproducible. Fix (1) before using it as evidence.
     """
+    if system is None:
+        system = build_system(config)
     realized: List[Candidate] = []
     seen: Set[MixtureKey] = set()
-    suggestions = torch.rand(n_screen, onehot.shape[0], **TKWARGS)
+    # Suggestions live in FEATURE space: onehot.shape[1] is the feature dimension (t_dim for
+    # one-hot, d for descriptors), not the fluid count.
+    suggestions = torch.rand(n_screen, onehot.shape[1], **TKWARGS)
     for i in range(n_screen):
         j1, j2, x1 = snap_selection(
             mode, suggestions[i], onehot, scbo_keys,
             config.mixture.composition_threshold, config.mixture.min_mole_frac,
+            representation=config.bo.chem_representation,
         )
         key = mixture_key_canonical(j1, j2, x1)
         if key in scbo_keys or key in seen:
             continue
         seen.add(key)
-        cand = realize_candidate(mode, j1, j2, x1, fluids, onehot, config)
+        cand = system.realize(mode, j1, j2, x1, fluids, onehot, config)
         if cand is not None:
             realized.append(cand)
 
@@ -644,8 +728,8 @@ def _propose_by_cei(
     # GPC2 (validity, P_valid): a constraint-feasible ORC operating point exists.
     if gpc2_model is not None:
         score = score * gpc_predict_proba(gpc2_model, gpc2_lik, props_norm)
-    # GPR2 (efficiency) EI: expected improvement — only with a valid incumbent (eta > 0).
-    if gpr2 is not None and best_eta > 0.0:
+    # GPR2 (efficiency) EI: expected improvement — only with a valid incumbent.
+    if gpr2 is not None and system.is_valid(best_eta):
         try:
             ei = LogExpectedImprovement(gpr2, best_f=best_eta)
             with torch.no_grad():

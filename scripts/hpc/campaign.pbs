@@ -1,0 +1,102 @@
+#!/bin/bash
+# PBS array job: the full corrected 4-arm campaign on Imperial RCS HPC.
+#
+# One array task = one (stage, mode, seed) triple, single core. Seeds are independent -- no
+# shared state, no communication -- so this is pure throughput; the small24 class is the right
+# fit and the GPU nodes are irrelevant (REFPROP is CPU Fortran and the GPs are tiny).
+#
+# Index map, 1..80:  arm = (IDX-1)/20, seed = (IDX-1)%20
+#   arm 0: onestage pure     arm 1: onestage mixture
+#   arm 2: twostage pure     arm 3: twostage mixture
+#
+# Submit:            qsub scripts/hpc/campaign.pbs
+# Smoke (1 task):    qsub -J 1-1 scripts/hpc/campaign.pbs
+# Cap concurrency:   qsub -J 1-80%20 scripts/hpc/campaign.pbs
+# Resubmit stragglers: pass a comma-separated index list, e.g. qsub -J 7-7 ... per missing seed
+#   (a seed is complete iff its summary.txt contains "n_loop_screens").
+#
+# See scripts/hpc/README.md for the one-time environment and REFPROP setup.
+
+#PBS -N orcbo_campaign
+#PBS -J 1-80
+#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -o logs/
+
+set -euo pipefail
+
+# ---- environment -----------------------------------------------------------------------
+# Repo location; override with qsub -v REPO=/path/to/repo
+REPO=${REPO:-$HOME/orc_bo}
+cd "$REPO"
+
+# One core per task: stop torch oversubscribing. Each process otherwise starts one thread per
+# visible core, which on a shared node is contention for no benefit at these problem sizes.
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+# REFPROP: directory holding librefprop.so plus the FLUIDS/MIXTURES data files. Keep it
+# mode 700 -- a single-user NIST licence covers machines "for your use only".
+export ORC_BO_REFPROP_PATH=${ORC_BO_REFPROP_PATH:-$HOME/refprop}
+
+# Load the toolchain module BEFORE activating the venv. A batch job starts with no modules
+# loaded, unlike your login shell: the venv's interpreter IS the module's Python, and
+# librefprop.so is linked against this GCCcore's libgfortran. Omit this and the job dies at
+# import even though the identical commands worked interactively.
+module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
+source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
+python -V   # recorded in the job log so a wrong interpreter is obvious in postmortem
+
+# ---- campaign settings -----------------------------------------------------------------
+# Must match across every arm or the results cannot be pooled.
+#
+# One shared resource pot of COST_BUDGET x PROCESS_COST = 100 x 50 = 5000 units. A process
+# evaluation costs 50; a property screen costs LAB_COST. The arms differ in how much of the pot
+# they spend on screens rather than simulations:
+#   one-stage  screens N_INIT chemicals at init, then 1 per proposal; simulates all of them.
+#   two-stage  screens N_SCREEN_INIT chemicals at init and simulates N_SIM_INIT of them, then
+#              buys target_budget (3) screens per proposal.
+export ORC_BO_COST_BUDGET=100
+export ORC_BO_PROCESS_COST=50
+export ORC_BO_LAB_COST=0        # free property screening: keeps the trajectory price-independent
+export ORC_BO_N_SCREEN_INIT=150 # chemicals two-stage characterises up front
+export ORC_BO_N_SIM_INIT=10     # how many of those it simulates (maximin spread in property space)
+export ORC_BO_RECUPERATOR=1
+export ORC_BO_GRID_POLISH=1     # earns its cost: dropping it moved eta by up to 1.03 pp
+# step8_proposal is left at its default (inverse -- the paper's method).
+# radius_norm chosen from bench/radius_sweep (2026-08-09, 8 seeds): 0.05 is the largest radius
+# at which two-stage screens throughout the run in every seed (median 42 loop screens vs ~10 at
+# 0.10/0.15), without the over-aggressive 0.02 (median 101, worst eta). It is the setting where
+# two-stage genuinely behaves like two-stage.
+export ORC_BO_RADIUS_NORM=0.05
+
+N_INIT=${N_INIT:-20}            # one-stage's initial simulations; also the leading slice of the
+                                # shared LHS pool, so its chemicals nest inside two-stage's 150.
+
+OUTDIR=${OUTDIR:-bench/hpc_campaign}
+N_SEEDS=${N_SEEDS:-20}
+
+# ---- index -> (stage, mode, seed) -------------------------------------------------------
+IDX=${PBS_ARRAY_INDEX:-1}
+ARM=$(( (IDX - 1) / N_SEEDS ))
+SEED=$(( (IDX - 1) % N_SEEDS ))
+
+case $ARM in
+  0) STAGE=onestage; MODE=pure ;;
+  1) STAGE=onestage; MODE=mixture ;;
+  2) STAGE=twostage; MODE=pure ;;
+  3) STAGE=twostage; MODE=mixture ;;
+  *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS" >&2; exit 2 ;;
+esac
+
+echo "[$(date -Is)] task $IDX -> $STAGE/$MODE seed $SEED  (host $(hostname))"
+
+python -m benchmarks.run_benchmark \
+  --stages "$STAGE" --modes "$MODE" \
+  --seed-list "$SEED" --n-init "$N_INIT" \
+  --backend REFPROP --workers 1 \
+  --outdir "$OUTDIR"
+
+echo "[$(date -Is)] task $IDX complete"

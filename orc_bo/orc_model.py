@@ -5,11 +5,18 @@ pipeline script. :class:`ORCSimulator` precomputes the heat-source/sink enthalpi
 :class:`~orc_bo.config.ORCConfig` and evaluates the cycle efficiency and pinch
 constraints for a given working fluid and pair of operating pressures.
 
-Pinch constraints use saturation (bubble/dew) temperatures so that zeotropic temperature
-glide in mixtures is handled correctly: both ends of each heat exchanger must satisfy the
-pinch, and the binding (maximum) violation is returned. The working fluid must stay at
-least ``pinch_evap_k`` / ``pinch_cond_k`` degrees from the source/sink profile at every
-point (not just avoid crossing it); see :class:`~orc_bo.config.ORCConfig`.
+Pinch constraints come from a full-profile analysis: the working-fluid temperature is
+sampled along each heat exchanger (capturing the bubble/dew kinks and any zeotropic glide)
+and compared against the linear water profile, returning the minimum approach. This locates
+the true, often *internal*, pinch -- so the fluid must stay at least ``pinch_evap_k`` /
+``pinch_cond_k`` degrees from the source/sink profile at every point, not just at the two
+ends. The earlier endpoint-only check compared the bubble temperature to the source outlet,
+which over-constrained subcooled-inlet operation and excluded valid higher-pressure optima;
+see :meth:`ORCSimulator._min_approach` and :class:`~orc_bo.config.ORCConfig`.
+
+An optional recuperator (``use_recuperator``) recovers turbine-exhaust heat to preheat the
+evaporator inlet, raising efficiency; it is off by default. See
+:meth:`ORCSimulator._recuperated_evap_inlet`.
 """
 from __future__ import annotations
 
@@ -120,6 +127,94 @@ class ORCSimulator:
         return (f"carnot_guard: {r}/{n} simulate calls ({pct:.2f}%) exceeded the eta "
                 f"ceiling {ceiling:.4f} and were rejected ({verdict})")
 
+    def _recuperated_evap_inlet(
+        self, state: CP.AbstractState, p_evap: float, p_cond: float,
+        h1: float, h2: float, t_dew_cond_c: float, t_bub_evap_c: float,
+    ) -> float:
+        """Enthalpy [J/kg] entering the evaporator after an internal heat exchanger
+        (recuperator) preheats the pump outlet with turbine-exhaust heat.
+
+        Models the recuperator as a counterflow exchanger with a cold-end minimum approach
+        of ``dt_recup_k`` (the paper's Delta_T_recup): the hot stream (turbine exhaust at
+        ``p_cond``) cools toward the cold inlet temperature + approach, the cold stream (pump
+        outlet at ``p_evap``) heats toward the hot inlet temperature - approach, and the heat
+        actually exchanged is the smaller of the two capacities. The hot stream is not cooled
+        below its dew point and the cold stream not heated above its bubble point, so neither
+        changes phase inside the recuperator (matching the paper's practice of raising the
+        recuperator pinch to avoid recuperator condensation). Turbine and pump work are
+        unaffected -- only the evaporator inlet enthalpy rises, reducing the evaporator duty
+        and raising efficiency. Returns ``h1`` unchanged if no heat can be transferred or any
+        flash fails (the recuperator is a bonus; its failure must not fail the cycle).
+        """
+        o = self.orc
+        dt = o.dt_recup_k
+        try:
+            state.update(CP.HmassP_INPUTS, h1, p_evap)
+            t1 = state.T()  # pump outlet (cold inlet) temperature [K]
+            state.update(CP.HmassP_INPUTS, h2, p_cond)
+            t2 = state.T()  # turbine outlet (hot inlet) temperature [K]
+
+            # Hot stream cools to (cold inlet + approach), floored at its dew point.
+            t_hot_out = max(t1 + dt, t_dew_cond_c + 273.15)
+            if t_hot_out >= t2:
+                return h1  # exhaust not hot enough to give up any heat
+            state.update(CP.PT_INPUTS, p_cond, t_hot_out)
+            dh_hot = h2 - state.hmass()
+
+            # Cold stream heats to (hot inlet - approach), capped at its bubble point.
+            t_cold_out = min(t2 - dt, t_bub_evap_c + 273.15)
+            if t_cold_out <= t1:
+                return h1
+            state.update(CP.PT_INPUTS, p_evap, t_cold_out)
+            dh_cold = state.hmass() - h1
+
+            return h1 + max(0.0, min(dh_hot, dh_cold))
+        except thermo.ThermoError:
+            return h1
+
+    def _min_approach(
+        self, state: CP.AbstractState, p: float, h_start: float, h_end: float,
+        t_water_start_c: float, t_water_end_c: float, *, fluid_is_hot: bool,
+        knots: tuple[float, ...] = (), n: int = 10,
+    ) -> float:
+        """Minimum temperature approach [degC] between the working fluid and the water stream
+        by a full-profile pinch analysis (not just the exchanger endpoints).
+
+        The working fluid flows from enthalpy ``h_start`` to ``h_end`` at pressure ``p``; the
+        single-phase water stream's temperature varies linearly with the heat transferred, from
+        ``t_water_start_c`` (aligned with ``h_start``) to ``t_water_end_c`` (aligned with
+        ``h_end``). That linearity is exact because heat transferred is linear in the fluid
+        enthalpy at constant mass flow, so sampling along the fluid enthalpy traces the true
+        temperature profile. The endpoint-only check this replaces mis-located the pinch: for a
+        subcooled inlet the tightest approach is *internal* (at the bubble point, where the
+        source is hotter than its outlet), so comparing the bubble temperature to the source
+        outlet was over-conservative and excluded valid higher-pressure optima (matching the
+        paper's points).
+
+        Sampling is ``n`` uniform steps PLUS every ``knots`` enthalpy (the bubble/dew phase
+        boundaries) that falls in range. The kinks matter because the pinch of these profiles
+        sits at a phase boundary (where the fluid temperature stops rising / starts falling); a
+        purely uniform grid can step over that sharp corner and under-report the pinch, so the
+        knots are sampled explicitly and a small ``n`` then suffices. ``fluid_is_hot`` selects
+        the sign: the evaporator's water is the hot stream (gap = water - fluid); the
+        condenser's fluid is hot (gap = fluid - water). A negative return means the profiles
+        cross.
+        """
+        span = h_end - h_start
+        fracs = [k / n for k in range(n + 1)]
+        if span != 0.0:
+            lo, hi = (h_start, h_end) if span > 0 else (h_end, h_start)
+            fracs += [(hk - h_start) / span for hk in knots if lo < hk < hi]
+        min_gap = float("inf")
+        for frac in fracs:
+            state.update(CP.HmassP_INPUTS, h_start + frac * span, p)
+            t_wf_c = state.T() - 273.15
+            t_water_c = t_water_start_c + frac * (t_water_end_c - t_water_start_c)
+            gap = (t_wf_c - t_water_c) if fluid_is_hot else (t_water_c - t_wf_c)
+            if gap < min_gap:
+                min_gap = gap
+        return min_gap
+
     def simulate(self, wf: str, p_evap_bar: float, p_cond_bar: float) -> SimulationResult:
         """Simulate one ORC operating point.
 
@@ -159,33 +254,50 @@ class ORCSimulator:
             h2s = thermo.h_isentropic_from_s_p(s_g, p_cond, wf, self.backend, "turbine")
             h2 = h_g - o.turbine_eff * (h_g - h2s)
 
-            # Condenser pinch (handles glide): hot end = dew, cold end = bubble. Adding
-            # pinch_cond_k requires a minimum approach, not just no crossing.
-            state.update(CP.PQ_INPUTS, p_cond, 1)
-            t_dew_cond_c = state.T() - 273.15
-            state.update(CP.PQ_INPUTS, p_cond, 0)
-            t_bub_cond_c = state.T() - 273.15
-            snk_pinch = max(o.t_out_sink_c - t_dew_cond_c,
-                            o.t_in_sink_c - t_bub_cond_c) + o.pinch_cond_k
-
             # Pump: isentropic compression with efficiency.
             h1s = thermo.h_isentropic_from_s_p(s_f, p_evap, wf, self.backend, "pump")
             h1 = h_f - (h_f - h1s) / o.pump_eff
 
-            # Evaporator pinch (handles glide): cold end = bubble, hot end = dew. Adding
-            # pinch_evap_k requires a minimum approach, not just no crossing.
+            # Saturation states at the recuperator's phase boundaries (dew at the condenser,
+            # bubble at the evaporator) so it neither condenses nor boils a stream; the same
+            # enthalpies are the pinch "knots" -- the kinks each min-approach must sample.
+            state.update(CP.PQ_INPUTS, p_cond, 1)
+            t_dew_cond_c = state.T() - 273.15
+            h_dew_cond = state.hmass()
             state.update(CP.PQ_INPUTS, p_evap, 0)
             t_bub_evap_c = state.T() - 273.15
-            state.update(CP.PQ_INPUTS, p_evap, 1)
-            t_dew_evap_c = state.T() - 273.15
-            src_pinch = max(t_dew_evap_c - o.t_in_source_c,
-                            t_bub_evap_c - o.t_out_source_c) + o.pinch_evap_k
+            h_bub_evap = state.hmass()
 
-            # Energy balance.
+            # Optional recuperator: preheat the evaporator inlet with turbine-exhaust heat.
+            # It must be applied before the pinch analysis because it changes both the
+            # evaporator inlet (h_evap_in) and, by the same heat, the condenser inlet.
+            h_evap_in = h1
+            if o.use_recuperator:
+                h_evap_in = self._recuperated_evap_inlet(
+                    state, p_evap, p_cond, h1, h2, t_dew_cond_c, t_bub_evap_c
+                )
+            # Heat the recuperator drew from the exhaust also cools the condenser inlet.
+            h_cond_in = h2 - (h_evap_in - h1)
+
+            # Pinch constraints by full-profile analysis (minimum approach along each
+            # exchanger), not just the endpoints -- see _min_approach. Positive = the profiles
+            # come closer than the required minimum approach (or cross); feasible when <= 0.
+            src_approach = self._min_approach(
+                state, p_evap, h_evap_in, h_g, o.t_out_source_c, o.t_in_source_c,
+                fluid_is_hot=False, knots=(h_bub_evap,))
+            snk_approach = self._min_approach(
+                state, p_cond, h_cond_in, h_f, o.t_out_sink_c, o.t_in_sink_c,
+                fluid_is_hot=True, knots=(h_dew_cond,))
+            src_pinch = o.pinch_evap_k - src_approach
+            snk_pinch = o.pinch_cond_k - snk_approach
+
+            # Energy balance. The source fixes q_evap; the (possibly preheated) inlet enthalpy
+            # sets the working-fluid flow. Turbine and pump specific work are unchanged; a
+            # higher h_evap_in shrinks (h_g - h_evap_in), raising mfr_wf and hence efficiency.
             q_evap = o.mfr_source * (self._hin_src - self._hout_src)
-            if (h_g - h1) <= 0:
+            if (h_g - h_evap_in) <= 0:
                 return self._penalty
-            mfr_wf = q_evap / (h_g - h1)
+            mfr_wf = q_evap / (h_g - h_evap_in)
             w_pump = mfr_wf * (h1 - h_f)
             w_turb = mfr_wf * (h_g - h2)
             w_gen = o.generator_eff * w_turb
