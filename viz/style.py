@@ -25,11 +25,15 @@ import matplotlib as mpl
 import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 
-# Make the sibling ``benchmarks`` package importable however this script is launched, so
-# figures reuse the exact best-eta / bootstrap-CI methodology behind the LaTeX table.
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# Make the ``orc_bo`` and ``benchmarks`` packages importable however this script is
+# launched, so figures reuse the exact best-eta / bootstrap-CI methodology behind the LaTeX
+# table. Those packages live inside a variant tree (nested/ or joint/, chosen by
+# ORC_BO_VARIANT), so the path setup is delegated to _variant; REPO_ROOT remains the repo
+# root because bench/ and viz/figures/ are shared across variants.
+_VIZ_DIR = Path(__file__).resolve().parent
+if str(_VIZ_DIR) not in sys.path:
+    sys.path.insert(0, str(_VIZ_DIR))
+from _variant import DATA_DIR, REPO_ROOT, VARIANT, VARIANT_ROOT  # noqa: E402,F401
 
 # Default locations. DATA_ROOT can be overridden with the ORC_BO_BENCH environment variable
 # so a renamed results tree does not need a code edit.

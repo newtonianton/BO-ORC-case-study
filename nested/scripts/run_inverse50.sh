@@ -31,7 +31,7 @@ export ORC_BO_STEP8_PROPOSAL=inverse
 # Interpreter is overridable so the same launcher works on Windows (Git Bash, venv/Scripts)
 # and on Linux/HPC (PY=python after activating the environment).
 PY=${PY:-./venv/Scripts/python.exe}
-OUT=${OUT:-bench/inverse50}
+OUT=${OUT:-../bench/inverse50}
 
 for mode in mixture pure; do
   pending=()

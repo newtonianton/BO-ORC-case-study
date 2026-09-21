@@ -31,7 +31,10 @@ set -euo pipefail
 
 # ---- environment (identical to campaign.pbs) -------------------------------------------
 REPO=${REPO:-$HOME/orc_bo}
-cd "$REPO"
+# Which code variant to run: nested/ (inner SCBO over the process variables) or
+# joint/ (one BO over chemicals and process variables). Override with qsub -v VARIANT=joint.
+VARIANT=${VARIANT:-nested}
+cd "$REPO/$VARIANT"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -60,7 +63,7 @@ export ORC_BO_GRID_POLISH=1
 # step8_proposal defaults to inverse (the paper's method).
 
 N_INIT=${N_INIT:-20}
-OUTDIR=${OUTDIR:-bench/radius_sweep}
+OUTDIR=${OUTDIR:-../bench/radius_sweep}
 N_SEEDS=${N_SEEDS:-8}
 
 # ---- index -> (arm, seed) --------------------------------------------------------------

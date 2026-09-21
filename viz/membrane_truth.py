@@ -10,15 +10,21 @@ from __future__ import annotations
 import csv
 import itertools
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
 
-from orc_bo.config import MembraneConfig
-from orc_bo.systems.membrane import black_box_properties
+# This module imports orc_bo directly, so it must put the chosen variant tree on sys.path
+# itself rather than relying on whichever script imported it having done so first.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _variant import DATA_DIR, REPO_ROOT  # noqa: E402
 
-REPO = Path(__file__).resolve().parent.parent
-LIBRARY = REPO / "orc_bo" / "data" / "polymer_library.csv"
+from orc_bo.config import MembraneConfig  # noqa: E402
+from orc_bo.systems.membrane import black_box_properties  # noqa: E402
+
+REPO = REPO_ROOT
+LIBRARY = DATA_DIR / "polymer_library.csv"
 
 
 def load_descriptors() -> dict[str, tuple[float, float]]:

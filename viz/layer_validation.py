@@ -30,6 +30,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import style  # noqa: E402
+from _variant import DATA_DIR  # noqa: E402
 from membrane_truth import blend_sample  # noqa: E402
 
 from orc_bo.config import AppConfig  # noqa: E402
@@ -52,7 +53,7 @@ def audit_gpr1(ax_pa, ax_al):
     cfg = replace(AppConfig(), system="membrane")
     cfg = replace(cfg, twostage=replace(cfg.twostage, n_screen_init=150))
     system = build_system(cfg)
-    items = system.load_library(REPO / "orc_bo/data/polymer_library.csv")
+    items = system.load_library(DATA_DIR / "polymer_library.csv")
     feat = system.feature_matrix(items, cfg)
     pool = initial_design("mixture", items, feat, cfg, SEED, None, set(), realize=system.realize)
     x_train = torch.stack([c.x_feat for c in pool])

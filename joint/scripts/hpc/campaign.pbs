@@ -29,7 +29,10 @@ set -euo pipefail
 # ---- environment -----------------------------------------------------------------------
 # Repo location; override with qsub -v REPO=/path/to/repo
 REPO=${REPO:-$HOME/orc_bo}
-cd "$REPO"
+# Which code variant to run: nested/ (inner SCBO over the process variables) or
+# joint/ (one BO over chemicals and process variables). Override with qsub -v VARIANT=joint.
+VARIANT=${VARIANT:-joint}
+cd "$REPO/$VARIANT"
 
 # One core per task: stop torch oversubscribing. Each process otherwise starts one thread per
 # visible core, which on a shared node is contention for no benefit at these problem sizes.
@@ -78,7 +81,7 @@ export ORC_BO_RADIUS_NORM=0.05
 N_INIT=${N_INIT:-20}            # one-stage's initial simulations; also the leading slice of the
                                 # shared LHS pool, so its chemicals nest inside two-stage's 150.
 
-OUTDIR=${OUTDIR:-bench/hpc_campaign}
+OUTDIR=${OUTDIR:-../bench/hpc_campaign}
 N_SEEDS=${N_SEEDS:-20}
 
 # ---- index -> (stage, mode, seed) -------------------------------------------------------

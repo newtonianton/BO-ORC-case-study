@@ -28,7 +28,10 @@
 set -euo pipefail
 
 REPO=${REPO:-$HOME/orc_bo}
-cd "$REPO"
+# Which code variant to run: nested/ (inner SCBO over the process variables) or
+# joint/ (one BO over chemicals and process variables). Override with qsub -v VARIANT=joint.
+VARIANT=${VARIANT:-nested}
+cd "$REPO/$VARIANT"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -50,7 +53,7 @@ export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
 export ORC_BO_CHEM_REPR=descriptor
 
 N_INIT=${N_INIT:-20}
-OUTDIR=${OUTDIR:-bench/membrane_desc}
+OUTDIR=${OUTDIR:-../bench/membrane_desc}
 N_SEEDS=${N_SEEDS:-50}
 
 IDX=${PBS_ARRAY_INDEX:-1}

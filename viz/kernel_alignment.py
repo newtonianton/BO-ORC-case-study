@@ -30,6 +30,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import style  # noqa: E402
+from _variant import DATA_DIR  # noqa: E402
 from membrane_truth import blend_sample, load_descriptors  # noqa: E402
 from orc_bo.pipelines.common import load_fluids  # noqa: E402
 from orc_bo.targeting import PropNormalizer  # noqa: E402
@@ -119,7 +120,7 @@ def build_orc():
         Tc=("Tc_K", "first"), Pc=("Pc_Pa", "first"), eta=("eta", "max")).reset_index()
     d = d.sample(min(N_SUB, len(d)), random_state=0)
     fluids = {f.name: j for j, f in
-              enumerate(load_fluids(REPO / "orc_bo/data/Joback_Refrigerants.csv"))}
+              enumerate(load_fluids(DATA_DIR / "Joback_Refrigerants.csv"))}
     recs = [(fluids[r.comp1], fluids[r.comp2] if isinstance(r.comp2, str) and r.comp2 else None,
              float(r.x1)) for r in d.itertuples()]
     return recs, d[["Tc", "Pc"]].to_numpy(float), d["eta"].to_numpy(float) * 100

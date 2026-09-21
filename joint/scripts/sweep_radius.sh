@@ -26,7 +26,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 PY=${PY:-./venv/Scripts/python.exe}
-OUT=${OUT:-bench/radius_sweep}
+OUT=${OUT:-../bench/radius_sweep}
 SEEDS=${SEEDS:-0,1,2,3,4}
 # TOTAL is the whole pot IN UNITS (e.g. 2500), not a count of runs. One process evaluation
 # costs PROCESS_COST units, so the run count the engine actually uses is TOTAL / PROCESS_COST.

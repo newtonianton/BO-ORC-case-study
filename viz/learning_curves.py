@@ -48,6 +48,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import style  # noqa: E402
+from _variant import DATA_DIR  # noqa: E402
 from membrane_truth import exact_optimum, load_descriptors  # noqa: E402
 
 from orc_bo.config import MembraneConfig  # noqa: E402
@@ -132,7 +133,7 @@ def orc_dataset():
     d = d[(d.eta > 0) & (d.eta < 0.135)].groupby("mixture").agg(
         comp1=("comp1", "first"), comp2=("comp2", "first"), x1=("x1", "first"),
         Tc=("Tc_K", "first"), Pc=("Pc_Pa", "first"), eta=("eta", "max")).reset_index()
-    fluids = load_fluids(REPO / "orc_bo/data/Joback_Refrigerants.csv")
+    fluids = load_fluids(DATA_DIR / "Joback_Refrigerants.csv")
     fl = {f.name: j for j, f in enumerate(fluids)}
     X = np.zeros((len(d), len(fl)))
     for r, row in enumerate(d.itertuples()):

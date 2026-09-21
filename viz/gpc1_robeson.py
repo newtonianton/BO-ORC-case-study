@@ -29,6 +29,7 @@ from scipy.stats import qmc
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import style  # noqa: E402
+from _variant import DATA_DIR  # noqa: E402
 
 from orc_bo.config import AppConfig  # noqa: E402
 from orc_bo.pipelines.common import initial_design  # noqa: E402
@@ -46,7 +47,7 @@ N_GRID = 220
 cfg = replace(AppConfig(), system="membrane")
 cfg = replace(cfg, twostage=replace(cfg.twostage, n_screen_init=150, radius_norm=RADIUS))
 system = build_system(cfg)
-items = system.load_library(REPO / "orc_bo" / "data" / "polymer_library.csv")
+items = system.load_library(DATA_DIR / "polymer_library.csv")
 feat = system.feature_matrix(items, cfg)
 
 # ---- the seed's own Stage-1: screened pool -> normalizer ------------------------------

@@ -28,7 +28,10 @@
 set -euo pipefail
 
 REPO=${REPO:-$HOME/orc_bo}
-cd "$REPO"
+# Which code variant to run: nested/ (inner SCBO over the process variables) or
+# joint/ (one BO over chemicals and process variables). Override with qsub -v VARIANT=joint.
+VARIANT=${VARIANT:-nested}
+cd "$REPO/$VARIANT"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -56,12 +59,12 @@ ARM=$(( (IDX - 1) / N_SEEDS ))
 SEED=$(( (IDX - 1) % N_SEEDS ))
 
 case $ARM in
-  0) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=10; OUT=bench/init_sweep/orc_one15 ;;
-  1) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=10; N_SIM=10; OUT=bench/init_sweep/orc_one10 ;;
-  2) SYS=membrane; STAGE=onestage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
-  3) SYS=membrane; STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
-  4) SYS=membrane; STAGE=twostage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
-  5) SYS=membrane; STAGE=twostage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=bench/init_sweep/membrane15 ;;
+  0) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=10; OUT=../bench/init_sweep/orc_one15 ;;
+  1) SYS=orc;      STAGE=onestage; MODE=mixture; N_INIT=10; N_SIM=10; OUT=../bench/init_sweep/orc_one10 ;;
+  2) SYS=membrane; STAGE=onestage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=../bench/init_sweep/membrane15 ;;
+  3) SYS=membrane; STAGE=onestage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=../bench/init_sweep/membrane15 ;;
+  4) SYS=membrane; STAGE=twostage; MODE=pure;    N_INIT=15; N_SIM=15; OUT=../bench/init_sweep/membrane15 ;;
+  5) SYS=membrane; STAGE=twostage; MODE=mixture; N_INIT=15; N_SIM=15; OUT=../bench/init_sweep/membrane15 ;;
   *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS (max 6*N_SEEDS)" >&2; exit 2 ;;
 esac
 
