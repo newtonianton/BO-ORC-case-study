@@ -23,11 +23,20 @@ Note on configuration: Table 4 is a RECUPERATED cycle (dt_recup = 15 C). Config 
 ``load_config()`` and the recuperator is forced on -- ``AppConfig()`` would silently supply the
 recuperator-OFF defaults and read about 1.2 pp low, which is what invalidated the previous
 attempt at this validation.
+
+THIS SCRIPT IS THE ONE SANCTIONED USE OF THE DEPRECATED RECUPERATOR (see
+``config.RECUPERATOR_DEPRECATION``). Campaigns run the plain subcritical cycle; the recuperator
+path survives *only* so that this comparison stays like-for-like with the paper's Table 4, which
+is recuperated. Deleting the recuperator therefore deletes check (A) -- the project's only
+external validation of the cycle model -- so it must outlive the campaign-side deprecation. The
+``DeprecationWarning`` raised here is expected and is suppressed below rather than silenced
+globally, so that any *other* caller still hears it.
 """
 from __future__ import annotations
 
 import csv
 import sys
+import warnings
 from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -117,7 +126,13 @@ def check_a(verbose: bool = True) -> Tuple[List[Tuple[str, float, float, float]]
     cfg = _paper_config()
     fluids = load_fluids(REPO / "orc_bo" / "data" / "Joback_Refrigerants.csv")
     by_name = {f.name: f for f in fluids}
-    sim = ORCSimulator(orc=cfg.orc, backend=cfg.thermo.backend)
+    with warnings.catch_warnings():
+        # The recuperator is deprecated everywhere else; here it is the whole point (see module
+        # docstring), so this one construction opts out. Scoped to the single statement and
+        # matched on the message, so any other DeprecationWarning still gets through.
+        warnings.filterwarnings("ignore", message="ORCConfig.use_recuperator is deprecated",
+                                category=DeprecationWarning)
+        sim = ORCSimulator(orc=cfg.orc, backend=cfg.thermo.backend)
 
     results: List[Tuple[str, float, float, float]] = []
     skipped: List[str] = []

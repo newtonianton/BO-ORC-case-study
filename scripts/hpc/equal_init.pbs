@@ -47,7 +47,10 @@ export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150
 export ORC_BO_N_SIM_INIT=10
-export ORC_BO_RECUPERATOR=1
+# DEPRECATED 2026-09-18: the ORC recuperator is being removed from the cycle model. Every bench
+# tree written before this date ran it ON and reads roughly 1.2 pp higher, so results from here
+# on are NOT efficiency-comparable with them. Set this back to 1 only to reproduce such a tree.
+export ORC_BO_RECUPERATOR=0
 export ORC_BO_GRID_POLISH=1
 export ORC_BO_RADIUS_NORM=0.05
 export ORC_BO_INIT_SELECTION=nested

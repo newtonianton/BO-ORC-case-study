@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import pytest
 
@@ -50,15 +51,46 @@ def test_recuperator_off_by_default(simulator):
     assert simulator.orc.use_recuperator is False
 
 
+def test_enabling_the_recuperator_warns_that_it_is_deprecated():
+    """The recuperator is deprecated (campaigns run the plain subcritical cycle), but the code
+    path is retained for ``scripts/validate_chys.py`` -- Chys et al. Table 4 is a recuperated
+    cycle, so deleting it would delete the project's only external validation of the model.
+    A caller that switches it on must hear about it, whichever route they take."""
+    from orc_bo.config import ORCConfig, load_config
+
+    with pytest.warns(DeprecationWarning, match="use_recuperator is deprecated"):
+        ORCSimulator(orc=ORCConfig(use_recuperator=True), backend="HEOS")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ORC_BO_RECUPERATOR", "1")
+        with pytest.warns(DeprecationWarning, match="use_recuperator is deprecated"):
+            assert load_config().orc.use_recuperator is True
+
+
+def test_disabling_the_recuperator_is_silent():
+    """Only *enabling* the deprecated path is noisy; the supported setting must stay quiet or
+    every campaign log fills with a warning about a feature it is not using."""
+    from orc_bo.config import load_config
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ORC_BO_RECUPERATOR", "0")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            assert load_config().orc.use_recuperator is False
+
+
 def test_recuperator_raises_efficiency():
     """With the recuperator on, efficiency must be at least as high (strictly higher for a
     fluid with superheated turbine exhaust). Note: with the full-profile pinch, the recuperator
     changes the evaporator inlet (and, by the same heat, the condenser inlet), so the pinch
-    margins may shift too -- they are no longer recuperator-independent."""
+    margins may shift too -- they are no longer recuperator-independent.
+
+    Deprecated, but still pinned: ``validate_chys.py`` depends on this path being correct."""
     from orc_bo.config import ORCConfig
 
     base = ORCSimulator(orc=ORCConfig(use_recuperator=False), backend="HEOS")
-    recup = ORCSimulator(orc=ORCConfig(use_recuperator=True), backend="HEOS")
+    with pytest.warns(DeprecationWarning):
+        recup = ORCSimulator(orc=ORCConfig(use_recuperator=True), backend="HEOS")
     # Toluene at a feasible operating point: a dry fluid, superheated turbine exhaust ->
     # real recuperator benefit.
     p_evap, p_cond = 1.3, 0.1

@@ -23,9 +23,10 @@ python -m benchmarks.run_benchmark \
 
 - **`cost_budget` is the number of SCBO evaluations per run**, set via `ORC_BO_COST_BUDGET`
   (NOT `--scbo-budget`, which is the *inner* Thompson-sampling iteration count for one fluid).
-- Key env vars (read by `config.load_config()`): `ORC_BO_RECUPERATOR`, `ORC_BO_COST_BUDGET`,
+- Key env vars (read by `config.load_config()`): `ORC_BO_COST_BUDGET`,
   `ORC_BO_LAB_COST`, `ORC_BO_PROCESS_COST`, `ORC_BO_GRID_POLISH`, `ORC_BO_STEP8_PROPOSAL`,
-  `ORC_BO_VALIDITY_PRIOR`, `ORC_BO_BENCH` (viz data root).
+  `ORC_BO_VALIDITY_PRIOR`, `ORC_BO_BENCH` (viz data root). `ORC_BO_RECUPERATOR` still exists but
+  is **deprecated** — see §7.
 - **Resumable launcher:** `scripts/run_inverse50.sh` (in-repo; the old `scratchpad/run_overnight.sh`
   was lost when the scratchpad was wiped — keep launchers in `scripts/`, not the scratchpad). A
   seed counts as complete iff its `summary.txt` contains `n_loop_screens` (written at run end), so
@@ -684,8 +685,36 @@ distinct fluid is √2 from every other, so the GP cannot generalise across chem
 ## 7. Gotchas
 
 - **Build config via `load_config()`**, never `AppConfig()`. Only `load_config()` applies the
-  `ORC_BO_*` env vars (incl. `ORC_BO_RECUPERATOR`); `AppConfig()` uses defaults with the
-  recuperator OFF — a throwaway validation once printed η ~1.2 pp low for this reason.
+  `ORC_BO_*` env vars; `AppConfig()` uses defaults — a throwaway validation once printed
+  η ~1.2 pp low because it missed the recuperator setting this way.
+- **THE RECUPERATOR IS DEPRECATED (2026-09-18).** Campaigns run the plain subcritical cycle:
+  `use_recuperator` defaults `False`, every launcher in `scripts/` now exports
+  `ORC_BO_RECUPERATOR=0`, enabling it by either route raises a `DeprecationWarning`
+  (`config.RECUPERATOR_DEPRECATION`) and writes a `recuperator: DEPRECATED, ENABLED …` note into
+  `summary.txt`. **It is retained, not removed**, and there is exactly one sanctioned caller:
+  `scripts/validate_chys.py`, which forces it on because Chys et al. Table 4 *is* a recuperated
+  cycle (dt_recup = 15 °C). Deleting the path deletes check (A) — the project's only external
+  validation of the cycle model — so it must outlive the campaign-side deprecation.
+  ⚠ **Every bench tree in §8 ran the recuperator ON** (their `summary.txt` says
+  `use_recuperator=True`) and reads ~1.2 pp higher than a run made today. Do **not** pool or
+  compare η across the boundary; the next campaign re-baselines all four arms. To reproduce an
+  old tree, set the launcher's `ORC_BO_RECUPERATOR` back to 1.
+- **The Carnot guard is NOT the artifact filter — do not deprecate it, and do not trust it to
+  catch bad property data** (measured 2026-09-18 over all 2 158 seed-runs / 47.4 M `simulate`
+  calls in `bench/`). It fires: 1 536 rejections (0.003 % of calls) in 82 seeds, **every one a
+  mixture arm**. Ceiling = `min(eta_max=0.35, carnot=0.2954)` — `eta_max` can therefore *never*
+  bind and is dead config; the live number is always 0.2954. At 2.2× the best legitimate η ever
+  found (13.30 %) it has no false-positive risk, so it is a cheap, correct sanity guard and
+  removing it would let the optimiser chase fake optima. **But the four artifacts that actually
+  contaminated results all passed it**: butene+HeavyWater (D₂O) at **23.8 / 24.2 / 26.5 / 26.5 %**
+  (`campaign_v2/twostage_mixture/seed_023`, `hard_library/cull20` seeds 018/041,
+  `equal_init/cull20/seed_041`). Even the *tight* finite-stream bound (Lorenz, log-mean source
+  150→135 / sink 25→35 = **0.2706**) misses them — they are thermodynamically admissible numbers
+  from bad REFPROP D₂O mixing rules, so **no correct bound can catch them.** The real filter is
+  the empirical `ETA_CEIL = 0.135` mask, which is re-declared as a bare literal in
+  `viz/{ablation_plots,cost_axis_plots,bottleneck_sufficiency,kernel_alignment,learning_curves}.py`
+  — five copies, and only 0.2 pp above the best real fluid, so a genuine 13.6 % fluid would be
+  silently masked as an artifact. Define it once and widen it before the next campaign.
 - **`viz/figures/ratio_sweep/ratio_sweep.png` is STALE** (2026-07-27, pre-fix, from `bench/prepinch`).
   Its `final_pc50`/`final_pcfree` trees are gone, so `ratio_sweep.py` can't regenerate it.
   `scratchpad/ratio_sweep_prefix.py` (which rendered `viz/figures/ratio_sweep_prefix/`) was lost

@@ -78,5 +78,6 @@ def orc_system() -> System:
         is_valid=lambda eta: eta > 0.0,
         target_band=_target_band,
         reports=lambda simulator: [simulator.carnot_report(),
-                                   simulator.backend_failure_report()],
+                                   simulator.backend_failure_report()]
+        + ([simulator.recuperator_report()] if simulator.orc.use_recuperator else []),
     )

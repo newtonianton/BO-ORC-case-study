@@ -247,8 +247,17 @@ backend; `test_orc_model.py` asserts the refactored code reproduces them.
 
 ## Notes and scope
 
-* The ORC model is a saturated subcritical cycle at a single operating point (no superheat
-  or recuperator), with source/sink conditions and efficiencies in `config.ORCConfig`.
+* The ORC model is a saturated subcritical cycle at a single operating point (no superheat),
+  with source/sink conditions and efficiencies in `config.ORCConfig`.
+* **The recuperator is deprecated** (2026-09-18). `ORCConfig.use_recuperator` defaults to
+  `False`, every launcher in `scripts/` now exports `ORC_BO_RECUPERATOR=0`, and enabling it
+  by either route raises a `DeprecationWarning` and adds a `recuperator:` note to the run's
+  `summary.txt`. The code path (`ORCSimulator._recuperated_evap_inlet`, `dt_recup_k`) is
+  **retained, not removed**, because `scripts/validate_chys.py` needs it: Chys et al. (2012)
+  Table 4 is a recuperated cycle, so it is the only configuration in which the project's one
+  external validation of the cycle model is like-for-like. Note the consequence — every bench
+  tree written before this date ran the recuperator ON and reads ~1.2 pp higher, so its
+  efficiencies are **not comparable** with runs made from here on.
 * Mixture flammability/azeotropy are not modeled; `MixtureConstraintManager` offers
   composition, miscibility, property-range, and weighted GWP/ODP/cost screening for
   multi-criteria extensions (e.g. efficiency vs GWP).

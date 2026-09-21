@@ -44,7 +44,10 @@ export ORC_BO_COST_BUDGET=$(( TOTAL / PROCESS_COST ))
 export ORC_BO_PROCESS_COST="$PROCESS_COST"
 echo "pot = $TOTAL units = $ORC_BO_COST_BUDGET process evaluations at $PROCESS_COST each"
 export ORC_BO_LAB_COST=0          # free screening: isolates the mechanism from the price
-export ORC_BO_RECUPERATOR=1
+# DEPRECATED 2026-09-18: the ORC recuperator is being removed from the cycle model. Every bench
+# tree written before this date ran it ON and reads roughly 1.2 pp higher, so results from here
+# on are NOT efficiency-comparable with them. Set this back to 1 only to reproduce such a tree.
+export ORC_BO_RECUPERATOR=0
 export ORC_BO_GRID_POLISH=1
 export ORC_BO_STEP8_PROPOSAL=inverse
 export ORC_BO_N_SCREEN_INIT=${ORC_BO_N_SCREEN_INIT:-150}

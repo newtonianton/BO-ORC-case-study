@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import warnings
 from typing import NamedTuple
 
 import numpy as np
 import CoolProp.CoolProp as CP
 
-from .config import ORCConfig, ThermoBackend
+from .config import RECUPERATOR_DEPRECATION, ORCConfig, ThermoBackend
 from .logging_setup import get_logger
 from . import thermo
 
@@ -25,6 +26,8 @@ class ORCSimulator:
         self.orc = orc or ORCConfig()
         self.backend = backend
         o = self.orc
+        if o.use_recuperator:
+            warnings.warn(RECUPERATOR_DEPRECATION, DeprecationWarning, stacklevel=2)
         self._hin_src = thermo.enthalpy_tp("water", o.t_in_source_c + 273.15, o.source_pressure_pa)
         self._hout_src = thermo.enthalpy_tp("water", o.t_out_source_c + 273.15, o.source_pressure_pa)
         t_hot = o.t_in_source_c + 273.15
@@ -67,6 +70,10 @@ class ORCSimulator:
         ceiling = min(self.orc.eta_max, self._carnot)
         return (f"carnot_guard: {r}/{n} simulate calls ({pct:.2f}%) exceeded the eta "
                 f"ceiling {ceiling:.4f} and were rejected ({verdict})")
+
+    def recuperator_report(self) -> str:
+        return (f"recuperator: DEPRECATED, ENABLED (dt_recup_k={self.orc.dt_recup_k:.1f} K) "
+                "-- eta is not comparable with non-recuperated runs")
 
     def _recuperated_evap_inlet(
         self, state: CP.AbstractState, p_evap: float, p_cond: float,

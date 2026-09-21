@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional
@@ -13,6 +14,13 @@ except ModuleNotFoundError:
 ThermoBackend = Literal["REFPROP", "HEOS"]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent
+
+RECUPERATOR_DEPRECATION = (
+    "ORCConfig.use_recuperator is deprecated and will be removed. Run the plain subcritical "
+    "cycle (use_recuperator=False). The recuperator path is retained only for "
+    "scripts/validate_chys.py, whose reference (Chys et al. 2012, Table 4) is a recuperated "
+    "cycle; efficiencies from recuperated runs are not comparable with non-recuperated ones."
+)
 
 
 @dataclass(frozen=True)
@@ -282,7 +290,10 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
 
     recuperator = os.environ.get("ORC_BO_RECUPERATOR")
     if recuperator is not None and recuperator != "":
-        config = replace(config, orc=replace(config.orc, use_recuperator=bool(int(recuperator))))
+        enabled = bool(int(recuperator))
+        if enabled:
+            warnings.warn(RECUPERATOR_DEPRECATION, DeprecationWarning, stacklevel=2)
+        config = replace(config, orc=replace(config.orc, use_recuperator=enabled))
 
     return config
 
