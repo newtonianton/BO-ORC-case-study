@@ -132,6 +132,34 @@ prediction is itself the reason to run this.
   `_grid_polish`, `run_scbo` and `membrane.optimize_module*` all still exist in `joint/`; nothing
   in `joint/orc_bo/pipelines/` imports them. They back check (B), `test_scbo.py` and
   `test_membrane.py`'s Hammond fidelity assertions.
+- ⚠ **GPR2 is fitted on ALL evaluated points, failures included — do not revert this to
+  nested's valid-only rule.** In nested, GPR2 modelled η over *property* space, where an
+  infeasible chemical has no meaningful η and GPC2 handled validity; fitting only valid points
+  was correct. Under joint, feasibility is a function of the **operating point you chose**, so a
+  failed point is a real measurement of the surface GPR2 models. Excluding them leaves expected
+  improvement high at points already measured, and the loop re-proposes them forever.
+  Measured on a completed 400-evaluation `twostage_pure` run: **278 of 400 evaluations were
+  exact duplicate `(chemical, p_evap, p_cond)` triples** (122 distinct), against one-stage's
+  **400/400 distinct, zero duplicates** — one-stage's GP always saw penalties, so its EI
+  collapsed at anything sampled. The simulator is deterministic (0 duplicates returned a
+  different η), so every repeat bought nothing at a full `process_cost`. After the fix:
+  **0 duplicates, feasible fraction 5.5 % → 85 %** (matching one-stage's 83–88 %), best η
+  9.261 % → 9.980 % in a fifth the budget. Pinned by
+  `test_gpr2_is_fitted_on_failed_evaluations_too`.
+  ⚠ **A novelty list over operating points is the wrong fix** and was rejected. Exact matching
+  is useless — the next-best point on a 2048-point Sobol grid is its neighbour. A radius
+  suppresses duplicates and legitimate local refinement with one hand-set threshold: **68 % of
+  two-stage's evaluations sit within 0.05 of its own optimum**, so a radius-0.05 filter would
+  gut convergence along with the waste (and caps any chemical at ~1/(π·0.05²) ≈ 127 points).
+  This project already carries one such knob, `radius_norm`, which needed its own sweep.
+- **Concentration on one chemical is NOT a bug** — it is what the joint architecture should do,
+  since a chemical is a 2-D operating-point subspace rather than a point. Both arms do it to the
+  same degree and both land on the chemical that yields their best result: one-stage put
+  **279/400 evaluations on n-Octane** (its best, 9.713 %), two-stage **315/400 on
+  MethylLinolenate** (its best, 9.261 %), visiting 20 and 23 of 61 fluids respectively. With
+  only 61 pure fluids there is little chemical space to explore; the mixture arms visited
+  225–259 distinct chemicals because that space is effectively continuous. Judge two-stage on
+  **distinct operating points per chemical**, never on how concentrated it is.
 - **Boxes are cached per chemical** and every bound fallback is counted and reported in
   `summary.txt` (`pressure box: ...`). Watch the **degenerate** count specifically: a degenerate
   fallback restores the 0.2 %-feasible triple→critical box for that chemical and would quietly
