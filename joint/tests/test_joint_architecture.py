@@ -265,6 +265,37 @@ def test_a_zero_variance_gp_draws_sobol_instead_of_a_flat_acquisition(tmp_path, 
     assert len(set(result.sequence)) > 1, "proposals collapsed to a single repeated candidate"
 
 
+def test_gpr2_is_fitted_on_failed_evaluations_too():
+    """In nested, GPR2 modelled eta over PROPERTY space and an infeasible chemical had no
+    meaningful eta, so only valid points were fitted. In joint, feasibility is a function of
+    the operating point you chose, so a failed point is a real measurement of the surface being
+    modelled. Excluding them leaves expected improvement high at points already measured, and
+    the loop re-proposes them forever: a completed 400-evaluation two-stage run spent 265 of
+    its evaluations re-reading identical (chemical, p_evap, p_cond) triples, against one-stage's
+    zero -- one-stage's GP sees every observation, penalties included."""
+    torch.manual_seed(0)
+    cfg = _heos_config()
+    system, _, _ = _hexane(cfg)
+    penalty = cfg.orc.infeasible_penalty
+
+    y_norm = torch.tensor([0.4, 0.55], dtype=torch.double)
+    u = torch.rand(24, 2, dtype=torch.double)
+    x = torch.cat([y_norm.expand(24, -1), u], dim=1)
+    # A surface where most points fail: exactly the regime that produced the duplicates.
+    y = torch.full((24, 1), penalty, dtype=torch.double)
+    y[:4] = torch.tensor([[0.07], [0.08], [0.09], [0.10]], dtype=torch.double)
+
+    gpr2 = fit_target_gp(x, y)
+    with torch.no_grad():
+        mu = gpr2.posterior(x).mean.reshape(-1)
+
+    # The surrogate must know the failed points are bad; a valid-only fit cannot, because it
+    # never saw them.
+    assert float(mu[4:].mean()) < float(mu[:4].mean()), \
+        "GPR2 must rank measured failures below measured successes"
+    assert float(mu[4:].mean()) < 0.0, "measured failures must predict below zero"
+
+
 def test_initial_operating_points_are_shared_and_deterministic():
     """Both arms draw their initial operating points from one seeded block, so an equal-start
     ablation compares like with like; a fresh draw per arm would reintroduce exactly the

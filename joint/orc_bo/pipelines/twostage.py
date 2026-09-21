@@ -342,10 +342,9 @@ def _exploitation_loop(
                 y_valid = torch.tensor([[1.0 if v else 0.0] for v in valid], **TKWARGS)
                 gpc2_model, gpc2_lik = train_gpc(x_all, y_valid, steps=ts.gpc_steps,
                                              lr=ts.gpc_lr, prior_mean=ts.validity_prior_mean)
-            keep = [i for i, e in enumerate(scbo_eta) if system.is_valid(e)]
-            if len(keep) >= 3:
-                y_eta = torch.tensor([[scbo_eta[i]] for i in keep], **TKWARGS)
-                gpr2 = fit_target_gp(x_all[keep], y_eta)
+            if len(scbo_eta) >= 3:
+                y_eta = torch.tensor([[e] for e in scbo_eta], **TKWARGS)
+                gpr2 = fit_target_gp(x_all, y_eta)
         if inverse:
             (chosen, u_star, asked_targets_real, labels, metadata,
              p_real) = _propose_by_inverse_design(
