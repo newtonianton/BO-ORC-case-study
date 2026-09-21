@@ -137,6 +137,51 @@ prediction is itself the reason to run this.
   fallback restores the 0.2 %-feasible triple→critical box for that chemical and would quietly
   cripple it. Measured 0/61 on pures and 0/6 on the mixtures tested.
 
+### Dead runs: measured, and why they are rare (2026-09-21)
+
+**~37 % of random mixture draws are infeasible at EVERY operating point** — measured over 59
+chemicals drawn exactly as `initial_design` draws them. Pure: **0 %**. This is a property of the
+library, not of the architecture, and the nested campaigns agree almost exactly: their INIT
+feasible fraction for mixtures is **60.8 % (hpc_campaign) / 66.7 % (campaign_v2) / 65.0 %
+(equal_init)** against the 63 % viable measured here, and 100 % for pure against 0 % hopeless.
+
+The discriminator is `p_evap_hi`, the dew pressure at 140 °C: every viable draw reached ≥ 0.96 bar,
+every hopeless one capped at ≤ 0.39 bar — too involatile to run this source at all. A hopeless
+chemical costs **one evaluation in both architectures**; the difference is that nested's
+evaluation is *conclusive* (it searched the whole box) while joint's is *ambiguous* (one miss
+cannot separate "bad chemical" from "bad operating point").
+
+That ambiguity is the only thing joint makes worse, and it is small at the campaign's settings:
+
+| P(no feasible INIT), mixture | nested | joint |
+|---|---|---|
+| `n_init = 20` (the campaign) | ~0.37²⁰ ≈ 10⁻⁹ | **0.8 %** |
+| `n_init = 8` | ~10⁻⁴ | 13.7 % |
+
+Nested never hit one: **0/50 seeds in all three campaigns**. Do **not** generalise from a small
+smoke — the `n_init = 8` smoke that surfaced this drew 5/8 hopeless and died, which is a 1-in-7
+event at that setting and a 1-in-125 event at `n_init = 20`. Giving each init chemical 2–3
+operating points would take 0.8 % to 0 % at a cost of ~40 evaluations per seed (10 % of budget);
+that trade was considered and **rejected**.
+
+Two cheap fixes were taken instead, neither of which costs budget or changes which chemicals are
+drawn (so joint's pool stays identical to nested's):
+
+1. **Zero-variance guard** (`onestage.py`). If every evaluation so far returned the same value the
+   GP has no variance, the acquisition is flat, and its argmax **saturates coordinates at the box
+   corners** — which makes `snap_to_mixture` return exactly `x1 = 0.5` every time and collapses
+   the run into one repeated proposal. Measured: **5/5 equimolar snaps** on an all-penalty init
+   versus 1/5 with a single feasible point. The guard draws a Sobol point instead. Re-running the
+   seed that died: 0/20 feasible → **2/20, best η 7.73 %**. Pinned by
+   `test_a_zero_variance_gp_draws_sobol_instead_of_a_flat_acquisition`.
+   ⚠ This is why test stubs for `_evaluate` must **vary** — a constant stub silently routes
+   proposals through Sobol and tests the wrong path.
+2. **Degenerate boxes fail closed** (`systems/orc.py`). When both ends of a variable fall back to
+   `[p_triple, p_crit]` the box is the ~0.2 %-feasible one; `op_bounds` now returns `None` and
+   `evaluate` returns the penalty **without simulating**. The chemical is still drawn and still
+   charged. Two-stage needs no guard: its proposal score always includes GPC1, which is trained on
+   reachability labels rather than η and so never loses variance.
+
 ### Chys et al. did not use BO at all
 
 Appendix B, p. 9: *"Optimizations were performed with the generalized reduced gradient method

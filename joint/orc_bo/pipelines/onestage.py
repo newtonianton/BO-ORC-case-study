@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 import torch
+from torch.quasirandom import SobolEngine
 
 from botorch.acquisition import qLogExpectedImprovement
 from botorch.fit import fit_gpytorch_mll
@@ -21,7 +22,7 @@ from ..geometry import (
     snap_selection,
 )
 from ..logging_setup import get_logger
-from ..seeding import base_seed
+from ..seeding import base_seed, derive_seed
 from ..systems import System, build_system
 from .. import thermo
 from .common import (
@@ -75,7 +76,7 @@ def _refine_operating_point(
     config: AppConfig,
     fallback: torch.Tensor,
 ) -> torch.Tensor:
-    if op_dim <= 0:
+    if op_dim <= 0 or acqf is None:
         return fallback
     try:
         x_ref, _ = optimize_acqf(
@@ -158,6 +159,7 @@ def run_onestage(
 
         sampler = SobolQMCNormalSampler(sample_shape=torch.Size([config.bo.mc_samples]))
         bounds = torch.stack([torch.zeros(dim, **TKWARGS), torch.ones(dim, **TKWARGS)])
+        blind = SobolEngine(dimension=dim, scramble=True, seed=derive_seed(9201))
         iteration = 0
         attempts = 0
         max_attempts = 4 * max(1, scbo_budget)
@@ -168,16 +170,24 @@ def run_onestage(
             elif iteration >= max(0, scbo_budget):
                 break
             attempts += 1
-            gp = SingleTaskGP(x_train, y_train, outcome_transform=Standardize(m=1))
-            fit_gpytorch_mll(ExactMarginalLogLikelihood(gp.likelihood, gp))
-            acqf = qLogExpectedImprovement(model=gp, best_f=y_train.max(), sampler=sampler)
-            x_cand, _ = optimize_acqf(
-                acq_function=acqf, bounds=bounds, q=1,
-                num_restarts=min(config.bo.num_restarts, 2 * dim),
-                raw_samples=config.bo.raw_samples,
-                options={"batch_limit": 5, "maxiter": 200},
-            )
-            x_next = x_cand.squeeze(0)
+            informative = float(y_train.max() - y_train.min()) > 0.0
+            if informative:
+                gp = SingleTaskGP(x_train, y_train, outcome_transform=Standardize(m=1))
+                fit_gpytorch_mll(ExactMarginalLogLikelihood(gp.likelihood, gp))
+                acqf = qLogExpectedImprovement(model=gp, best_f=y_train.max(), sampler=sampler)
+                x_cand, _ = optimize_acqf(
+                    acq_function=acqf, bounds=bounds, q=1,
+                    num_restarts=min(config.bo.num_restarts, 2 * dim),
+                    raw_samples=config.bo.raw_samples,
+                    options={"batch_limit": 5, "maxiter": 200},
+                )
+                x_next = x_cand.squeeze(0)
+            else:
+                acqf = None
+                x_next = blind.draw(1).to(**TKWARGS).squeeze(0)
+                logger.info("[%s] every evaluation so far returned the same value; the GP has "
+                            "no variance to fit, so drawing a Sobol point instead of "
+                            "optimising a flat acquisition", PHASE_OPT)
             j1, j2, x1 = _select(mode, x_next[:feat_dim], feat, set(), threshold, min_frac,
                                  config)
             evaluated_mixtures.add(mixture_key_canonical(j1, j2, x1))

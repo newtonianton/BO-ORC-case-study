@@ -31,6 +31,13 @@ def _heos_config(**bo_kwargs) -> AppConfig:
                    thermo=replace(base.thermo, backend="HEOS"))
 
 
+def _varying_evaluate(cand, u, sim, bo):
+    """A stub with per-chemical variation. A CONSTANT stub would trip the zero-variance guard
+    and route proposals through Sobol instead of the acquisition, which is not what the tests
+    using this are about."""
+    return 0.05 + 1e-4 * (hash(cand.wf) % 97), (5.0, 1.0)
+
+
 def _hexane(cfg: AppConfig):
     system = build_system(cfg)
     fluids = system.load_library(DATA_CSV)
@@ -126,7 +133,7 @@ def test_onestage_searches_chemistry_and_process_variables_jointly(tmp_path, mon
         return real_optimize_acqf(*args, **kwargs)
 
     monkeypatch.setattr(onestage_mod, "optimize_acqf", capture)
-    monkeypatch.setattr(orc_system_mod, "_evaluate", lambda *a, **k: (0.10, (5.0, 1.0)))
+    monkeypatch.setattr(orc_system_mod, "_evaluate", _varying_evaluate)
 
     cfg = _heos_config(cost_budget=6.0, process_cost=10.0, lab_cost=0.0)
     onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
@@ -150,7 +157,7 @@ def test_a_chemical_may_be_revisited_at_a_different_operating_point(tmp_path, mo
         return real_snap(mode, x_suggest, feat, evaluated, *a, **k)
 
     monkeypatch.setattr(onestage_mod, "snap_selection", capture_snap)
-    monkeypatch.setattr(orc_system_mod, "_evaluate", lambda *a, **k: (0.10, (5.0, 1.0)))
+    monkeypatch.setattr(orc_system_mod, "_evaluate", _varying_evaluate)
 
     cfg = _heos_config(cost_budget=8.0, process_cost=10.0, lab_cost=0.0)
     onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
@@ -196,6 +203,66 @@ def test_refinement_falls_back_when_there_is_nothing_to_refine_against():
     out = _refine_operating_point(None, None, None, 0.1, torch.tensor([0.5, 0.5],
                                   dtype=torch.double), 2, system, fallback)
     assert torch.equal(out, fallback)
+
+
+def test_a_degenerate_box_fails_closed_without_a_simulation(monkeypatch):
+    """When both ends of a variable fall back to [p_triple, p_crit] the box is the ~0.2%-feasible
+    one, spanning up to 10 orders of magnitude. Simulating in it wastes the call and inflates
+    that chemical's ordering-violation rate to ~50%, so it must fail closed instead. The
+    chemical is still drawn and still charged, so joint's pool stays identical to nested's."""
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+    orc_system_mod.reset_box_cache()
+
+    ptr_bar, pcrit_bar = 1.01 * cand.ptriple / 1e5, 0.99 * cand.pc / 1e5
+    monkeypatch.setattr(orc_system_mod, "_derive_pressure_bounds",
+                        lambda *a, **k: (ptr_bar, pcrit_bar, ptr_bar, pcrit_bar))
+
+    calls = {"n": 0}
+    real_simulate = simulator.simulate
+
+    def counting_simulate(*a, **k):
+        calls["n"] += 1
+        return real_simulate(*a, **k)
+
+    monkeypatch.setattr(simulator, "simulate", counting_simulate)
+
+    assert system.op_bounds(cand, simulator, cfg.bo) is None
+    eta, _ = system.evaluate(cand, torch.tensor([0.5, 0.2], dtype=torch.double),
+                             simulator, cfg.bo)
+    assert eta == simulator.orc.infeasible_penalty
+    assert calls["n"] == 0
+    assert "1 degenerate" in orc_system_mod.box_report()
+
+
+def test_a_zero_variance_gp_draws_sobol_instead_of_a_flat_acquisition(tmp_path, monkeypatch):
+    """If every evaluation returns the same value the GP has no variance, the acquisition is
+    flat, and its argmax saturates coordinates at the box corners -- which makes snap_to_mixture
+    return exactly x1 = 0.5 every time and the run degenerates into one repeated proposal.
+    Measured: 5/5 equimolar snaps with an all-penalty init against 1/5 with one feasible point.
+    At n_init=20 this affects ~0.8% of mixture seeds, so the guard is insurance, not a hot path.
+    """
+    penalty = AppConfig().orc.infeasible_penalty
+    monkeypatch.setattr(orc_system_mod, "_evaluate", lambda *a, **k: (penalty, (5.0, 1.0)))
+
+    called = {"acqf": 0}
+    real_optimize_acqf = onestage_mod.optimize_acqf
+
+    def capture(*args, **kwargs):
+        called["acqf"] += 1
+        return real_optimize_acqf(*args, **kwargs)
+
+    monkeypatch.setattr(onestage_mod, "optimize_acqf", capture)
+
+    # Pure mode: mixtures are REFPROP-only, and the guard does not depend on the mode.
+    cfg = _heos_config(cost_budget=10.0, process_cost=10.0, lab_cost=0.0)
+    result = onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
+                                       outdir=tmp_path, config=cfg)
+
+    assert called["acqf"] == 0, "a flat acquisition must not be optimised"
+    # The run still spends its budget, and on varied chemicals rather than one repeated snap.
+    assert len(result.sequence) == 10
+    assert len(set(result.sequence)) > 1, "proposals collapsed to a single repeated candidate"
 
 
 def test_initial_operating_points_are_shared_and_deterministic():

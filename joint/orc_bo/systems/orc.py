@@ -42,7 +42,7 @@ def box_report() -> str:
     single = sum(_BOX_NOTES[k] for k in ("p_evap_lo", "p_evap_hi", "p_cond_lo", "p_cond_hi"))
     return (
         f"pressure box: {n} distinct chemical(s) bounded, {_BOX_NOTES['unusable']} unusable, "
-        f"{_BOX_NOTES['degenerate']} degenerate fallback(s) to [p_triple, p_crit], "
+        f"{_BOX_NOTES['degenerate']} degenerate (failed closed, not simulated), "
         f"{single} single-bound fallback(s) "
         f"(evap_lo {_BOX_NOTES['p_evap_lo']}, evap_hi {_BOX_NOTES['p_evap_hi']}, "
         f"cond_lo {_BOX_NOTES['p_cond_lo']}, cond_hi {_BOX_NOTES['p_cond_hi']})"
@@ -50,7 +50,7 @@ def box_report() -> str:
 
 
 def _note_fallbacks(lo_e: float, hi_e: float, lo_c: float, hi_c: float,
-                    ptr_bar: float, pcrit_bar: float) -> None:
+                    ptr_bar: float, pcrit_bar: float) -> bool:
     def same(a: float, b: float) -> bool:
         return abs(a - b) <= 1e-12 * max(1.0, abs(b))
 
@@ -58,7 +58,7 @@ def _note_fallbacks(lo_e: float, hi_e: float, lo_c: float, hi_c: float,
                   or (same(lo_c, ptr_bar) and same(hi_c, pcrit_bar)))
     if degenerate:
         _BOX_NOTES["degenerate"] += 1
-        return
+        return True
     if same(lo_e, ptr_bar):
         _BOX_NOTES["p_evap_lo"] += 1
     if same(hi_e, pcrit_bar):
@@ -67,6 +67,7 @@ def _note_fallbacks(lo_e: float, hi_e: float, lo_c: float, hi_c: float,
         _BOX_NOTES["p_cond_lo"] += 1
     if same(hi_c, pcrit_bar):
         _BOX_NOTES["p_cond_hi"] += 1
+    return False
 
 
 def _op_bounds(cand, simulator: ORCSimulator, bo: BOConfig) -> Optional[torch.Tensor]:
@@ -85,7 +86,12 @@ def _op_bounds(cand, simulator: ORCSimulator, bo: BOConfig) -> Optional[torch.Te
 
     lo_e, hi_e, lo_c, hi_c = _derive_pressure_bounds(cand.wf, simulator, bo, ptr_bar, pcrit_bar)
     _BOX_NOTES["boxes"] += 1
-    _note_fallbacks(lo_e, hi_e, lo_c, hi_c, ptr_bar, pcrit_bar)
+    if _note_fallbacks(lo_e, hi_e, lo_c, hi_c, ptr_bar, pcrit_bar):
+        logger.warning("Degenerate pressure box for %s: both ends of a variable fell back to "
+                       "[p_triple, p_crit], which is ~0.2%% feasible. Failing closed rather "
+                       "than spending a simulation on a box known to be dead.", cand.name)
+        _BOX_CACHE[key] = None
+        return None
 
     box = torch.tensor([[lo_e, lo_c], [hi_e, hi_c]], **TKWARGS)
     _BOX_CACHE[key] = box
