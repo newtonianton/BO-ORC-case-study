@@ -1,0 +1,97 @@
+#!/bin/bash
+# PBS array job: the radius_norm sweep on Imperial RCS HPC.
+#
+# Same shape as campaign.pbs -- one array task = one run, single core, seeds independent -- but
+# the arms are the four radius_norm values (two-stage mixture) plus a one-stage reference. The
+# reference does NOT vary with radius_norm, so it is run once, not four times.
+#
+# Total pot per run = COST_BUDGET x PROCESS_COST = 50 x 50 = 2500 units.
+#
+# Index map, 1..(5*N_SEEDS):  arm = (IDX-1)/N_SEEDS, seed = (IDX-1)%N_SEEDS
+#   arm 0: twostage mixture radius_norm 0.15
+#   arm 1: twostage mixture radius_norm 0.10
+#   arm 2: twostage mixture radius_norm 0.05
+#   arm 3: twostage mixture radius_norm 0.02
+#   arm 4: onestage mixture (reference; radius_norm does not apply)
+#
+# Submit (8 seeds -> 40 tasks):  qsub -J 1-40 -v N_SEEDS=8 scripts/hpc/radius_sweep.pbs
+# Smoke (1 task):                qsub -J 1-1  -v N_SEEDS=8 scripts/hpc/radius_sweep.pbs
+# Cap concurrency at 20:         qsub -J 1-40%20 -v N_SEEDS=8 scripts/hpc/radius_sweep.pbs
+#
+# See scripts/hpc/README.md for the one-time environment and REFPROP setup.
+
+#PBS -N orcbo_radius
+#PBS -J 1-40
+#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -o logs/
+
+set -euo pipefail
+
+# ---- environment (identical to campaign.pbs) -------------------------------------------
+REPO=${REPO:-$HOME/orc_bo}
+cd "$REPO"
+
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+export ORC_BO_REFPROP_PATH=${ORC_BO_REFPROP_PATH:-$HOME/refprop}
+
+# Load the toolchain module BEFORE activating the venv (a batch job starts with no modules).
+module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
+source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
+python -V
+
+# ---- run settings ----------------------------------------------------------------------
+# 2500-unit pot: 50 process evaluations at 50 units each. Free property screening keeps the
+# trajectory price-independent, so any screen price can be recovered afterwards by re-costing.
+export ORC_BO_COST_BUDGET=50
+export ORC_BO_PROCESS_COST=50
+export ORC_BO_LAB_COST=0
+export ORC_BO_N_SCREEN_INIT=150 # shared LHS pool; one-stage takes its leading N_INIT
+export ORC_BO_N_SIM_INIT=10     # two-stage's simulated subset
+# DEPRECATED 2026-09-18: the ORC recuperator is being removed from the cycle model. Every bench
+# tree written before this date ran it ON and reads roughly 1.2 pp higher, so results from here
+# on are NOT efficiency-comparable with them. Set this back to 1 only to reproduce such a tree.
+export ORC_BO_RECUPERATOR=0
+export ORC_BO_GRID_POLISH=1
+# step8_proposal defaults to inverse (the paper's method).
+
+N_INIT=${N_INIT:-20}
+OUTDIR=${OUTDIR:-bench/radius_sweep}
+N_SEEDS=${N_SEEDS:-8}
+
+# ---- index -> (arm, seed) --------------------------------------------------------------
+IDX=${PBS_ARRAY_INDEX:-1}
+ARM=$(( (IDX - 1) / N_SEEDS ))
+SEED=$(( (IDX - 1) % N_SEEDS ))
+
+case $ARM in
+  0) STAGE=twostage; RADIUS=0.15 ;;
+  1) STAGE=twostage; RADIUS=0.10 ;;
+  2) STAGE=twostage; RADIUS=0.05 ;;
+  3) STAGE=twostage; RADIUS=0.02 ;;
+  4) STAGE=onestage; RADIUS="" ;;   # reference: radius_norm does not apply
+  *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS (max 5*N_SEEDS)" >&2; exit 2 ;;
+esac
+
+# Each radius writes to its own subdirectory so the arms never collide; the reference sits
+# alongside them. This is the same layout scripts/sweep_radius.sh produces locally.
+if [ "$STAGE" = "onestage" ]; then
+  SUBDIR="$OUTDIR/onestage_ref"
+else
+  export ORC_BO_RADIUS_NORM="$RADIUS"
+  SUBDIR="$OUTDIR/r$RADIUS"
+fi
+
+echo "[$(date -Is)] task $IDX -> $STAGE mixture seed $SEED radius=${RADIUS:-n/a}  (host $(hostname))"
+
+python -m benchmarks.run_benchmark \
+  --stages "$STAGE" --modes mixture \
+  --seed-list "$SEED" --n-init "$N_INIT" \
+  --backend REFPROP --workers 1 \
+  --outdir "$SUBDIR"
+
+echo "[$(date -Is)] task $IDX complete"
