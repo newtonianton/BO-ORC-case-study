@@ -6,8 +6,46 @@ efficiency subject to pressure and pinch constraints.
 
 The optimizer searches a relaxed one-hot fluid space. Continuous suggestions are *snapped*
 to a concrete fluid: to the nearest vertex (a pure fluid) or to a point on an edge between
-two vertices (a binary mixture, with its mole fraction set by the projection). For each
-realized fluid, an inner SCBO (TuRBO) loop optimizes the operating pressures.
+two vertices (a binary mixture, with its mole fraction set by the projection).
+
+---
+
+## Two architectures, side by side
+
+The runnable code exists twice, as two sibling trees that differ only in **how the process
+variables (evaporating and condensing pressure) are handled**:
+
+| | `nested/` | `joint/` |
+|---|---|---|
+| outer search | chemicals only | chemicals **and** process variables |
+| process variables | solved per chemical by an inner SCBO (TuRBO) + grid polish | outer search dimensions |
+| simulations per evaluation | ~386 | **1** |
+| recorded `eta` | that chemical's *optimised* efficiency | efficiency **at the sampled operating point** |
+| default budget | 100 evaluations (5 000 units) | 400 evaluations (20 000 units) |
+
+⚠ **Efficiencies are not comparable across the two trees.** A joint evaluation buys one
+simulation where a nested evaluation bought a whole inner optimisation, so joint η is
+materially lower by construction. That is the point of the comparison, not a regression.
+Every `summary.txt` declares which architecture produced it.
+
+Each tree is self-contained (`orc_bo/`, `benchmarks/`, `scripts/`, `tests/`, its own
+`pyproject.toml` and its own copy of `orc_bo/data/`). `bench/`, `viz/` and `docs/` are shared
+at the repo root. `orc_bo` is not pip-installed, so imports resolve from the working
+directory — you select a variant by changing into it:
+
+```bash
+cd nested && ../venv/Scripts/python.exe -m pytest
+cd joint  && ../venv/Scripts/python.exe -m benchmarks.run_benchmark ... --outdir ../bench/<name>
+```
+
+The viz suite is shared and reads `ORC_BO_VARIANT` (default `nested`) to decide which tree to
+import from. On the HPC, each tree's `.pbs` launchers default to their own variant and accept
+`qsub -v VARIANT=joint`.
+
+The module map below describes `nested/orc_bo/`; `joint/orc_bo/` is identical except that the
+pipelines call `System.evaluate` (one simulation at a given operating point) instead of
+`System.inner_optimize`. `scbo.py` is retained there but no pipeline imports it — it still
+backs `scripts/validate_chys.py` and the SCBO tests.
 
 ---
 
@@ -99,6 +137,10 @@ SES36 (HEOS-only) are excluded so mixtures stay REFPROP-consistent.
 Both pipelines share the same flags: `--mode {pure,mixture}`, `--n-init`, `--scbo-budget`,
 `--outdir`, `--backend`, `--csv`, `--config`, `--log-level`. The seed comes from
 `PYTHONHASHSEED`, so runs are reproducible.
+
+> **Run these from inside a variant directory** (`cd nested` or `cd joint`) — that is what
+> selects the architecture. Results paths shown as `bench/...` become `../bench/...` from
+> there, so both variants write into the one shared results tree at the repo root.
 
 ### Pure fluids
 
@@ -231,8 +273,12 @@ radius_norm = 0.05
 
 ## Testing
 
+Each variant carries its own suite; both must pass.
+
 ```bash
-python -m pytest tests/ -v
+cd nested && ../venv/Scripts/python.exe -m pytest -q   # 90 tests
+cd joint  && ../venv/Scripts/python.exe -m pytest -q   # 99: the same 90, plus
+                                                       # tests/test_joint_architecture.py
 ```
 
 The geometry, thermo, ORC-model (golden values), constraints, and targeting

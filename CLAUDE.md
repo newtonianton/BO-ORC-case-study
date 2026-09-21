@@ -12,6 +12,156 @@ campaigns that anchor the current results, the fixes between them, and the gotch
 
 ---
 
+## 0. THE FORK — `nested/` vs `joint/` (2026-09-21)
+
+The runnable tree now exists **twice**. `git mv` put the original under `nested/`; `joint/` is a
+copy in which the process variables became outer search dimensions. `bench/`, `viz/`, `docs/`,
+`main.tex` and this file stay shared at the root. **Everything numbered below (§1–§8) describes
+`nested/` unless it says otherwise** — every bench tree in §8 came from that architecture.
+
+| | `nested/` | `joint/` |
+|---|---|---|
+| outer BO | chemicals only, `[0,1]^feat_dim` | chemicals **+** process variables, `[0,1]^(feat_dim+op_dim)` |
+| process variables | inner SCBO + grid polish, per chemical | outer dimensions, re-optimised after the chemistry resolves |
+| `simulate()` per evaluation | ~386 | **1** |
+| recorded `eta` | `max_d η(X,d)` — that chemical's optimum | `η(X,d)` at the sampled point |
+| budget | 100 evals (5 000 units) | **400 evals (20 000 units)** |
+
+`orc_bo` is not pip-installed, so **imports resolve from the working directory** — `cd nested` or
+`cd joint` selects the variant, with no import edits anywhere. Launchers default to their own
+tree and take `qsub -v VARIANT=joint`; `--outdir` becomes `../bench/<name>`. The shared viz suite
+picks a tree via `ORC_BO_VARIANT` (default `nested`) through `viz/_variant.py`.
+
+⚠ **η is NOT comparable across the two trees**, by construction, and both `summary.txt` headers
+now say which architecture wrote them. Joint will read materially lower: measured, 25 evaluations
+spent entirely on `d` for a single *already-known* fluid still land 0.3–1.3 pp short of the grid
+optimum nested reaches for free. In the joint loop those evaluations must also cover 61 chemical
+dimensions, so that is an optimistic bound.
+
+### What `d` is, and why the bounds are chemical-contingent
+
+The BO searches `u ∈ [0,1]^op_dim`, a **fraction of that chemical's own usable window**, which
+becomes a physical operating point only once the chemical is known. Resolution order — and the
+reason there is no circularity — is: fit → maximise the acquisition (pure surrogate arithmetic,
+no box needed) → snap/invert to a chemical → **then** build the box → map `u` → simulate once.
+
+`op_bounds` is the **saturation-derived box** (`_derive_pressure_bounds`), interpolated
+**linearly**. Both are revisions of the original specification, each forced by measurement:
+
+| box / spacing | feasible fraction |
+|---|---|
+| triple→critical, log *(originally specified)* | **0.2 – 1.2 %** |
+| triple→critical, conditional or linear | 0.2 – 1.2 % (linear erratic: 0.0 – 3.1 %) |
+| saturation-derived, log (`nested`'s setting) | 20.7 – 23.5 % |
+| **saturation-derived, linear** (`joint`) | **31.2 – 34.6 %** |
+
+- Triple→critical fails because `p_triple` is microscopic — n-Pentane's box spans 7.6 orders of
+  magnitude, isopentane's 10.6. At ~0.5 % feasible a 20-point init contains a feasible point with
+  probability ≈ 9.5 %, so most seeds would fit the GP to a constant penalty.
+- Linear beats log on the derived box on **three** independent tests: feasibility (+8–11 pp on
+  pures, **+12–23 pp on mixtures**), surface roughness (−25 %), and a real qLogEI loop over `d`
+  (wins 5/6 fluids, mean +1.00 pp, more feasible evaluations 6/6). Mechanism: `p_cond_lo` is set
+  one `buf` (10 K) *below* the hard sink-pinch limit, so the bottom of the condenser range is
+  infeasible by construction and log spacing crowds samples into exactly there.
+- **A `(p_evap, ratio)` reparameterisation is not worth doing.** In log coordinates it is a shear,
+  which preserves area: the naive version swaps a 50 % ordering-violation triangle for an
+  identical 50 % sub-triple-pressure one. The conditional version does remove ordering violations
+  but the freed area becomes sink-pinch violation (33 % → 49 %), netting **+0.6 pp**.
+- **A chemical-independent temperature box was tested and rejected.** The derived pressure box is
+  just the image of a fixed temperature box (dew at 15/140 °C, bubble at 25/65 °C) under each
+  fluid's saturation curve, so parameterising `d` in temperature would give identical semantics
+  for every fluid. It costs **−6 to −21 pp** feasibility on every fluid tested (uniform-in-T maps
+  to a roughly log-like distribution in pressure) and buys only ~3 pp of relative cross-chemical
+  RMSE reduction. Not a good trade.
+
+### The `u` geometry, and the thing that may be the whole result
+
+`u`'s physical meaning varies enormously: evaporator spans run **14.9× (R40) to 393 000×
+(MethylLinolenate)**, median 55×. Against one shared GP lengthscale. It survives anyway —
+leave-one-fluid-out over 8 fluids × 40 points, one-hot chemistry, **beats predict-the-mean on
+8/8** held-out fluids (RMSE 0.0399 vs 0.0536).
+
+⚠ **Optimal fractions are almost perfectly predicted by Tc.** Over 20 fluids stratified by Tc:
+`u₁*` spans 0.32–0.74 and `u₂*` 0.11–0.42, with **corr(u₁\*, Tc) = −0.966** and
+**corr(u₂\*, Tc) = −0.893** (against Pc: −0.06, +0.25). R142b (Tc 137 °C) wants `u₁*` = 0.737;
+MethylPalmitate (482 °C) wants 0.316.
+
+In (Tc, u₁) space the optimum is close to a straight ridge, which **GPR2 — indexed on exactly
+those coordinates — can learn from very few points, and one-stage's one-hot structurally cannot**
+(every fluid sits √2 from every other, so its GP can only learn a global average fraction).
+This is the *opposite* of nested's finding: there the inner SCBO solved `d` exactly per fluid, so
+Tc→fraction knowledge was worth nothing, consistent with `bench/equal_init` showing the 150 free
+screens do not pay on ORC. **The joint reframing restores an information advantage that the
+nested architecture destroyed. Expect the ORC tie to break in two-stage's favour** — that
+prediction is itself the reason to run this.
+
+### Things that changed meaning in `joint/`
+
+- **The novelty exclusion is GONE in both arms.** A chemical evaluated once was evaluated at ONE
+  operating point; with optimal fractions spanning 0.32–0.74, "already simulated" does not mean
+  "understood". Keeping the exclusion would strand every chemical at its first operating point and
+  exhaust the library in `|library|` evaluations. Pinned by
+  `test_a_chemical_may_be_revisited_at_a_different_operating_point`. **Side effect: two-stage's
+  candidate-starvation stop is gone** — the smoke seed spends its whole pot instead of halting on
+  "no novel candidate" at 41–47 of 50 (§4).
+- **Screens count DISTINCT chemicals, not evaluations.** A revisit buys no new property knowledge,
+  so `sum(screens) == distinct chemicals ≤ n_evals`. The old `== n_evals` invariant is dead.
+- **The operating point is re-optimised after the chemistry resolves**, rather than carried
+  forward from the proposal. One-stage re-maximises the acquisition with the chemical block pinned
+  to the snapped fluid; two-stage re-maximises validity × EI with Y pinned to the chemical's
+  *actual measured* properties. This is free (surrogate arithmetic, no simulations) and removes
+  snap drift and target-vs-realised drift. It is a **no-op when targeting hits exactly**, so it
+  only ever corrects. Do **not** instead simulate two operating points per proposal — that costs a
+  full `process_cost` to buy one extra sample.
+- **One-stage's property screen buys something different now.** §7 says it pays because
+  "determining a chemical's properties is a prerequisite for simulating it" — under joint,
+  simulating needs only the fluid string. What the screen actually buys is the **saturation-curve
+  data the pressure window needs**. There is no property-free route: any parameterisation needs
+  either the saturation curve or the critical/triple points, and the one genuinely property-free
+  option (a global box shared by all fluids) is catastrophic. Keep `realize_candidate`'s lookup:
+  the critical/triple values are load-bearing for **8 % of the library** — `p_evap_hi` raises for
+  **R142b (Tc 137.1 °C)** and **R236EA (139.3 °C)**, the only fluids whose critical temperature is
+  below the 140 °C evaporator ceiling (supercritical there, so `p_crit` *is* the right ceiling),
+  and `p_evap_lo`/`p_cond_lo` clamp for **D4** and **MethylPalmitate**, solid at 15/25 °C.
+- **`validate_chys.py` check (B) no longer reads a bench tree** in `joint/`. A joint campaign's
+  `eta` is the objective at a *sampled* operating point, so scraping it would compare Chys's
+  optimum against our un-optimised sample and indict the cycle model for a property of the search.
+  It now calls the retained `optimize_operating_conditions_robust` directly, with the recuperator
+  ON to match Table 4. Check (A) is untouched (mean |Δη| = 0.108 pp over 16 points, unchanged).
+- **The nested optimiser is retained but unwired.** `scbo.optimize_operating_conditions*`,
+  `_grid_polish`, `run_scbo` and `membrane.optimize_module*` all still exist in `joint/`; nothing
+  in `joint/orc_bo/pipelines/` imports them. They back check (B), `test_scbo.py` and
+  `test_membrane.py`'s Hammond fidelity assertions.
+- **Boxes are cached per chemical** and every bound fallback is counted and reported in
+  `summary.txt` (`pressure box: ...`). Watch the **degenerate** count specifically: a degenerate
+  fallback restores the 0.2 %-feasible triple→critical box for that chemical and would quietly
+  cripple it. Measured 0/61 on pures and 0/6 on the mixtures tested.
+
+### Chys et al. did not use BO at all
+
+Appendix B, p. 9: *"Optimizations were performed with the generalized reduced gradient method
+[Lasdon et al. 1978] with a convergence tolerance fixed at 10⁻⁴. Multidimensional functions were
+plotted to ascertain that the calculated maxima are global."* They **did** run a per-fluid inner
+optimisation over the process variables, and folded **composition into that same solve**, while
+never searching chemical identity (a curated list of 11 pures + 8 binaries + ternaries). So
+**`nested/` is the architecture structurally faithful to their method and `joint/` is the furthest
+departure from it** — deliberate, since Chys is the validation reference for the *cycle model*,
+not for the search methodology, but say so in the write-up rather than letting a reviewer find it.
+
+### Still open in `joint/`
+
+- The smoke run must report, per arm: budget lost to `p_cond >= p_evap` and to each pinch
+  violation, the per-bound fallback rate, **two-stage's real per-iteration cost** (it retrains both
+  classifiers and runs a 61-dim targeting acquisition per proposal — CLAUDE.md already records
+  membrane two-stage needing >6 h for this), and a log-vs-linear A/B under the real 63-dim search
+  rather than the per-fluid `d`-only proxy the spacing was chosen on.
+- Membrane keeps its **global product box and its existing log scaling** for area and thickness —
+  untested territory; only the ORC spacing was measured.
+- `viz` masks (`ETA_CEIL = 0.135`, five bare literals per §7) assume nested's η distribution.
+  Parameterise before plotting joint results.
+
+---
+
 ## 1. How to run a campaign
 
 ```bash

@@ -6,18 +6,24 @@ Two DIFFERENT checks, which answer different questions:
     p_cond and composition) and compare efficiency. This tests the thermodynamics, not the
     optimiser, and is the only apples-to-apples comparison with a published design point.
 
-(B) CAMPAIGN CONSISTENCY -- for Table 4 fluids that a campaign happened to evaluate, compare
-    our OPTIMISED efficiency to the paper's. We optimise pressures over the same cycle, so
-    ours should come out at or above theirs. Landing materially below on a known-good fluid
-    means the optimiser is failing, which is how the old boundary-optimum bimodality showed up.
+(B) OPTIMISER CONSISTENCY -- optimise the operating point for each Table 4 fluid and compare
+    our CONSTRAINED optimum to the paper's. We optimise pressures over the same cycle, so ours
+    should come out at or above theirs. Landing materially below on a known-good fluid means
+    the optimiser is failing, which is how the old boundary-optimum bimodality showed up.
+
+    Unlike the nested/ variant, (B) does NOT read a campaign tree here. Under the joint
+    architecture a recorded eta is the objective at the operating point the BO happened to
+    sample, not that chemical's optimum, so scraping a bench tree would blame the cycle model
+    for what is only a property of how well the run searched. (B) is a statement about the
+    model, so it calls the retained per-chemical optimiser directly.
 
 Run (A) before trusting any campaign::
 
     python scripts/validate_chys.py
 
-Run (B) against a results tree::
+Run (A) and (B) -- (B) costs one inner optimisation per Table 4 fluid, so it is slow::
 
-    python scripts/validate_chys.py bench/hpc_campaign
+    python scripts/validate_chys.py --with-optimiser-check
 
 Note on configuration: Table 4 is a RECUPERATED cycle (dt_recup = 15 C). Config is built with
 ``load_config()`` and the recuperator is forced on -- ``AppConfig()`` would silently supply the
@@ -49,6 +55,7 @@ from orc_bo.config import load_config                              # noqa: E402
 from orc_bo.geometry import make_refprop_mixture_string            # noqa: E402
 from orc_bo.orc_model import ORCSimulator                          # noqa: E402
 from orc_bo.pipelines.common import load_fluids                    # noqa: E402
+from orc_bo.scbo import optimize_operating_conditions_robust       # noqa: E402
 
 TABLE4 = REPO / "tests" / "data" / "chys2012_table4.csv"
 
@@ -186,48 +193,81 @@ def check_a(verbose: bool = True) -> Tuple[List[Tuple[str, float, float, float]]
     return results, skipped
 
 
-def check_b(tree: Path, verbose: bool = True) -> List[Tuple[str, float, float, float]]:
-    """Campaign consistency: our optimised efficiency vs the paper's, per Table 4 fluid.
+def check_b(verbose: bool = True) -> List[Tuple[str, float, float, float]]:
+    """Optimiser consistency: our CONSTRAINED optimum vs the paper's, per Table 4 fluid.
 
-    Matches on the component SET, ignoring composition -- the paper reports its own optimal
-    concentration, so the fair comparison is our best result for that pair against theirs.
+    This optimises the operating point for each Table 4 fluid directly, using the retained
+    per-chemical optimiser, rather than reading a campaign tree.
+
+    That difference is load-bearing in this variant. Under the joint architecture a campaign's
+    recorded eta is the objective AT the operating point the BO happened to sample, NOT that
+    chemical's optimum -- so scraping a bench tree would compare the paper's optimum against
+    our un-optimised sample and indict the cycle model for what is only a property of the
+    search. Check (B) is about the model, so it must not depend on how well a run searched.
+
+    The recuperator is forced ON, as in check (A): Table 4 is a recuperated cycle, and
+    campaigns are not, so a campaign-derived number would also be ~1.2 pp low for that reason
+    alone.
+
+    Matches on the component SET at the paper's own composition. Landing materially below the
+    paper on a known-good fluid means the optimiser is failing, which is how the old
+    boundary-optimum bimodality first showed up.
     """
-    reference = load_reference()
-    wanted: Dict[frozenset, Tuple[str, float]] = {}
-    for row in reference:
-        if row["comp1"] not in NAME_MAP:
-            continue
-        if row["comp2"] and row["comp2"] not in NAME_MAP:
-            continue
-        names = [NAME_MAP[row["comp1"]]]
-        if row["comp2"]:
-            names.append(NAME_MAP[row["comp2"]])
-        wanted[frozenset(names)] = (row["medium"], float(row["eta_pct"]))
+    cfg = _paper_config()
+    fluids = load_fluids(REPO / "orc_bo" / "data" / "Joback_Refrigerants.csv")
+    by_name = {f.name: f for f in fluids}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="ORCConfig.use_recuperator is deprecated",
+                                category=DeprecationWarning)
+        sim = ORCSimulator(orc=cfg.orc, backend=cfg.thermo.backend)
 
-    best: Dict[frozenset, float] = {}
-    for path in sorted(tree.glob("*/seed_*/scbo_results.csv")):
-        with open(path, newline="", encoding="utf-8") as fh:
-            for r in csv.DictReader(fh):
-                comps = frozenset(n for n in (r["comp1"], r["comp2"]) if n)
-                if comps in wanted:
-                    eta = float(r["eta"]) * 100.0
-                    if eta > best.get(comps, -1e9):
-                        best[comps] = eta
+    rows: List[Tuple[str, float, float, float]] = []
+    skipped: List[str] = []
+    for row in load_reference():
+        wf = _working_fluid(row, by_name, cfg.thermo.backend)
+        if wf is None:
+            skipped.append(f"{row['medium']} (component not in the fluid library)")
+            continue
+        try:
+            n1 = NAME_MAP[row["comp1"]]
+            if row["comp2"]:
+                n2 = NAME_MAP[row["comp2"]]
+                _, pcrit = thermo.critical_properties(n1, n2, float(row["x1"]), cfg.thermo,
+                                                      refprop1=by_name[n1].refprop,
+                                                      refprop2=by_name[n2].refprop)
+                ptriple = min(thermo.triple_pressure(n1, "HEOS"),
+                              thermo.triple_pressure(n2, "HEOS"))
+            else:
+                _, pcrit = thermo.pure_critical_properties(n1, "HEOS")
+                ptriple = thermo.triple_pressure(n1, "HEOS")
+        except Exception as exc:
+            skipped.append(f"{row['medium']} (properties unavailable: {exc})")
+            continue
 
-    rows = [(wanted[k][0], wanted[k][1], v, v - wanted[k][1]) for k, v in best.items()]
+        eta, _, _ = optimize_operating_conditions_robust(wf, pcrit, ptriple, sim, cfg.bo)
+        if eta <= 0:
+            skipped.append(f"{row['medium']} (no feasible operating point under our pinch)")
+            continue
+        paper = float(row["eta_pct"])
+        ours = eta * 100.0
+        rows.append((row["medium"], paper, ours, ours - paper))
+
     rows.sort(key=lambda r: r[3])
     if verbose:
-        print(f"\n=== (B) campaign consistency: {tree} ===")
+        print("\n=== (B) optimiser consistency: our constrained optimum vs Table 4 "
+              f"[backend={cfg.thermo.backend}, recuperator ON] ===")
         if not rows:
-            print("  no Table 4 fluid was evaluated in this tree")
+            print("  no Table 4 fluid could be optimised")
         else:
             print(f"{'medium':<24}{'paper %':>9}{'ours %':>9}{'delta pp':>10}")
             for medium, paper, ours, delta in rows:
                 flag = "  <-- BELOW PAPER" if delta < -0.1 else ""
                 print(f"{medium:<24}{paper:>9.2f}{ours:>9.2f}{delta:>+10.3f}{flag}")
             below = [r for r in rows if r[3] < -0.1]
-            print(f"\n  {len(rows)} Table 4 fluid(s) evaluated; {len(below)} below the paper "
+            print(f"\n  {len(rows)} Table 4 fluid(s) optimised; {len(below)} below the paper "
                   f"by more than 0.1 pp")
+        for s in skipped:
+            print(f"  SKIPPED: {s}")
     return rows
 
 
@@ -253,7 +293,12 @@ def main(argv: List[str]) -> int:
         ok = False
 
     if len(argv) > 1:
-        check_b(Path(argv[1]))
+        if Path(argv[1]).exists():
+            print(f"\nNOTE: check (B) no longer reads a results tree; ignoring {argv[1]}. "
+                  f"Under the joint architecture a campaign's eta is the objective at a "
+                  f"SAMPLED operating point, not that chemical's optimum, so (B) optimises "
+                  f"each Table 4 fluid directly instead.")
+        check_b()
 
     print("\nPASS" if ok else "\nFAILED")
     return 0 if ok else 1
