@@ -43,7 +43,7 @@ python -V
 
 export ORC_BO_SYSTEM=membrane
 export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
-export ORC_BO_COST_BUDGET=100
+export ORC_BO_COST_BUDGET=400   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150

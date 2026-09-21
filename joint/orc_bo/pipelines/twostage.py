@@ -33,8 +33,11 @@ from .common import (
     Fluid,
     RunWriter,
     TKWARGS,
+    affords_simulation,
     format_run_header,
     initial_design,
+    initial_operating_points,
+    resource_pot,
 )
 
 logger = get_logger(__name__)
@@ -42,15 +45,35 @@ logger = get_logger(__name__)
 PROP_NAMES = ("Tc", "Pc")
 
 
-def _resource_pot(config: AppConfig) -> float:
-    return (config.bo.cost_budget or 0.0) * config.bo.process_cost
-
-
-def _affords_simulation(writer: RunWriter, config: AppConfig) -> bool:
-    if config.bo.cost_budget is None:
-        return True
-    spent = writer.cost + writer.pending_screen_cost()
-    return spent + config.bo.process_cost <= _resource_pot(config) + 1e-9
+def _refine_operating_point(
+    gpc2_model,
+    gpc2_lik,
+    gpr2,
+    best_eta: float,
+    y_norm: torch.Tensor,
+    op_dim: int,
+    system: System,
+    fallback: torch.Tensor,
+    n_grid: int = 2048,
+) -> torch.Tensor:
+    if op_dim <= 0 or (gpc2_model is None and gpr2 is None):
+        return fallback
+    grid = SobolEngine(dimension=op_dim, scramble=True,
+                       seed=derive_seed(8101)).draw(n_grid).to(**TKWARGS)
+    pts = torch.cat([y_norm.reshape(1, -1).expand(n_grid, -1), grid], dim=1)
+    score = torch.ones(n_grid, **TKWARGS)
+    if gpc2_model is not None:
+        score = score * gpc_predict_proba(gpc2_model, gpc2_lik, pts)
+    if gpr2 is not None and system.is_valid(best_eta):
+        try:
+            ei = LogExpectedImprovement(gpr2, best_f=best_eta)
+            with torch.no_grad():
+                score = score * ei(pts.unsqueeze(1)).exp()
+        except Exception as exc:
+            logger.debug("EI term skipped in operating-point refinement: %s", exc)
+    if not torch.isfinite(score).any():
+        return fallback
+    return grid[int(torch.argmax(score).item())]
 
 
 @dataclass
@@ -163,7 +186,7 @@ def run_twostage(
     if config.bo.cost_budget is not None:
         logger.info("Resource pot %.1f units (%.1f evals x %.0f); Stage-1 L=%d screens "
                     "already spent (%.1f units)",
-                    _resource_pot(config), config.bo.cost_budget, config.bo.process_cost,
+                    resource_pot(config), config.bo.cost_budget, config.bo.process_cost,
                     n_lab, cost_offset)
 
     n_sim_init = min(ts.required_valid_init, len(screened))
@@ -190,6 +213,7 @@ def run_twostage(
     best_name = "(none)"
     n_scbo = 0
     scbo_props: List[List[float]] = []
+    scbo_u: List[List[float]] = []
     scbo_eta: List[float] = []
     scbo_keys: Set[MixtureKey] = set()
     header = format_run_header(config, stage="twostage", mode=mode, seed=seed,
@@ -199,26 +223,29 @@ def run_twostage(
                    lab_cost=config.bo.lab_cost,
                    prop_cols=system.prop_cols, op_cols=system.op_cols) as writer:
         order = 0
-        for cand in init_cands:
-            if not _affords_simulation(writer, config):
+        u_init = initial_operating_points(system.op_dim, len(init_cands))
+        for cand, u in zip(init_cands, u_init):
+            if not affords_simulation(writer, config):
                 logger.info("[%s] resource exhausted before the initial design was finished "
                             "(%.1f spent)", PHASE_INIT, writer.cost)
                 break
-            eta, *op_point = system.inner_optimize(cand, simulator, config.bo)
+            eta, op_point = system.evaluate(cand, u, simulator, config.bo)
             order += 1
             n_scbo += 1
             scbo_keys.add(mixture_key_canonical(cand.j1, cand.j2, cand.x1))
             writer.record(PHASE_INIT, order, mode, cand, eta, *op_point)
             scbo_props.append([cand.tc, cand.pc])
+            scbo_u.append([float(v) for v in u])
             scbo_eta.append(eta)
-            logger.info("[%s %d] %s: eta=%.5f", PHASE_INIT, order, cand.name, eta)
+            logger.info("[%s %d] %s at %s: eta=%.5f", PHASE_INIT, order, cand.name,
+                        tuple(round(float(v), 4) for v in op_point), eta)
             if eta > best_eta:
                 best_eta, best_name = eta, cand.name
 
         best_eta, best_name, order = _exploitation_loop(
             writer, order, fluids, onehot, scbo_keys, evaluated_mixtures, metadata, p_real,
             normalizer, asked_targets_real, labels, simulator, config, best_eta, best_name,
-            scbo_props, scbo_eta, system_budget=scbo_budget, mode=mode, system=system,
+            scbo_props, scbo_u, scbo_eta, system_budget=scbo_budget, mode=mode, system=system,
         )
         trailing = writer.flush_screens()
         if trailing:
@@ -269,6 +296,7 @@ def _exploitation_loop(
     best_eta: float,
     best_name: str,
     scbo_props: List[List[float]],
+    scbo_u: List[List[float]],
     scbo_eta: List[float],
     system_budget: int,
     mode: str = "mixture",
@@ -297,28 +325,30 @@ def _exploitation_loop(
     failures = 0
     while ts.failure_allowance <= 0 or failures < ts.failure_allowance:
         if config.bo.cost_budget is not None:
-            if not _affords_simulation(writer, config):
+            if not affords_simulation(writer, config):
                 logger.info("[%s] resource exhausted (%.2f of %.1f spent); stopping",
-                            PHASE_OPT, writer.cost, _resource_pot(config))
+                            PHASE_OPT, writer.cost, resource_pot(config))
                 break
         elif budget <= 0:
             break
+        op_dim = system.op_dim
         gpc2_model = gpc2_lik = gpr2 = None
         if scbo_props:
             props_t = normalizer.to_norm(torch.tensor(scbo_props, **TKWARGS), clip=True)
+            u_t = torch.tensor(scbo_u, **TKWARGS).reshape(len(scbo_u), op_dim)
+            x_all = torch.cat([props_t, u_t], dim=1)
             valid = [system.is_valid(e) for e in scbo_eta]
             if any(valid) and not all(valid):
                 y_valid = torch.tensor([[1.0 if v else 0.0] for v in valid], **TKWARGS)
-                gpc2_model, gpc2_lik = train_gpc(props_t, y_valid, steps=ts.gpc_steps,
+                gpc2_model, gpc2_lik = train_gpc(x_all, y_valid, steps=ts.gpc_steps,
                                              lr=ts.gpc_lr, prior_mean=ts.validity_prior_mean)
-            valid_pts = [(p, e) for p, e in zip(scbo_props, scbo_eta) if system.is_valid(e)]
-            if len(valid_pts) >= 3:
-                props_valid = normalizer.to_norm(
-                    torch.tensor([p for p, _ in valid_pts], **TKWARGS), clip=True)
-                y_eta = torch.tensor([e for _, e in valid_pts], **TKWARGS).reshape(-1, 1)
-                gpr2 = fit_target_gp(props_valid, y_eta)
+            keep = [i for i, e in enumerate(scbo_eta) if system.is_valid(e)]
+            if len(keep) >= 3:
+                y_eta = torch.tensor([[scbo_eta[i]] for i in keep], **TKWARGS)
+                gpr2 = fit_target_gp(x_all[keep], y_eta)
         if inverse:
-            chosen, asked_targets_real, labels, metadata, p_real = _propose_by_inverse_design(
+            (chosen, u_star, asked_targets_real, labels, metadata,
+             p_real) = _propose_by_inverse_design(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, evaluated_mixtures, metadata, p_real, asked_targets_real, labels,
                 normalizer, config, mode, writer, system=system,
@@ -326,7 +356,7 @@ def _exploitation_loop(
             x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)
             gpc1_model, gpc1_lik = train_gpc(x_gpc, y_gpc, steps=ts.gpc_steps, lr=ts.gpc_lr)
         else:
-            chosen = _propose_by_cei(
+            chosen, u_star = _propose_by_cei(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, normalizer, config, mode, n_screen, system=system,
             )
@@ -334,19 +364,26 @@ def _exploitation_loop(
             logger.info("[%s] no novel candidate could be realized; stopping", PHASE_OPT)
             break
 
-        if not _affords_simulation(writer, config):
+        if not affords_simulation(writer, config):
             spent = writer.flush_screens()
             logger.info("[%s] proposal screened %d chemical(s) but no resource remains for a "
                         "simulation (%.2f spent); stopping", PHASE_OPT, spent, writer.cost)
             break
 
-        eta, *op_point = system.inner_optimize(chosen, simulator, config.bo)
+        y_chosen = normalizer.to_norm(
+            torch.tensor([[chosen.tc, chosen.pc]], **TKWARGS), clip=True).reshape(-1)
+        u = _refine_operating_point(gpc2_model, gpc2_lik, gpr2, best_eta, y_chosen,
+                                    op_dim, system, u_star)
+
+        eta, op_point = system.evaluate(chosen, u, simulator, config.bo)
         order += 1
         budget -= 1
         writer.record(PHASE_OPT, order, mode, chosen, eta, *op_point)
         scbo_props.append([chosen.tc, chosen.pc])
+        scbo_u.append([float(v) for v in u])
         scbo_eta.append(eta)
-        logger.info("[%s %d] %s: eta=%.5f", PHASE_OPT, order, chosen.name, eta)
+        logger.info("[%s %d] %s at %s: eta=%.5f", PHASE_OPT, order, chosen.name,
+                    tuple(round(float(v), 4) for v in op_point), eta)
         if system.is_valid(eta):
             failures = 0
             if eta > best_eta:
@@ -378,13 +415,17 @@ def _propose_by_inverse_design(
     writer: RunWriter,
     n_grid: int = 8192,
     system: Optional[System] = None,
-) -> tuple[Optional[Candidate], torch.Tensor, torch.Tensor, List[MixtureKey], torch.Tensor]:
+) -> tuple[Optional[Candidate], torch.Tensor, torch.Tensor, torch.Tensor, List[MixtureKey],
+           torch.Tensor]:
     ts = config.twostage
     if system is None:
         system = build_system(config)
+    op_dim = system.op_dim
 
-    grid = SobolEngine(dimension=2, scramble=True, seed=derive_seed(8001)).draw(n_grid).to(**TKWARGS)
-    score = gpc_predict_proba(gpc1_model, gpc1_lik, grid)
+    grid = SobolEngine(dimension=2 + op_dim, scramble=True,
+                       seed=derive_seed(8001)).draw(n_grid).to(**TKWARGS)
+    grid_p, grid_u = grid[:, :2], grid[:, 2:]
+    score = gpc_predict_proba(gpc1_model, gpc1_lik, grid_p)
     if gpc2_model is not None:
         score = score * gpc_predict_proba(gpc2_model, gpc2_lik, grid)
     if gpr2 is not None and system.is_valid(best_eta):
@@ -394,7 +435,9 @@ def _propose_by_inverse_design(
                 score = score * ei(grid.unsqueeze(1)).exp()
         except Exception as exc:
             logger.debug("EI term skipped in inverse design: %s", exc)
-    p_star_real = normalizer.to_real(grid[int(torch.argmax(score).item())].unsqueeze(0))
+    best_row = int(torch.argmax(score).item())
+    p_star_real = normalizer.to_real(grid_p[best_row].unsqueeze(0))
+    u_star = grid_u[best_row]
 
     metadata, p_real, evaluated_mixtures, results = run_targeting(
         p_star_real, metadata, p_real, normalizer, onehot, evaluated_mixtures,
@@ -416,14 +459,11 @@ def _propose_by_inverse_design(
     p_star_norm = normalizer.to_norm(p_star_real, clip=False)
     dists = torch.norm(p_norm_all - p_star_norm, dim=-1)
     for row in torch.argsort(dists).tolist():
-        key = mixture_key_canonical(*metadata[row])
-        if key in scbo_keys:
-            continue
         cand = system.realize(mode, *metadata[row], fluids, onehot, config)
         if cand is not None:
-            scbo_keys.add(key)
-            return cand, asked_targets_real, labels, metadata, p_real
-    return None, asked_targets_real, labels, metadata, p_real
+            scbo_keys.add(mixture_key_canonical(*metadata[row]))
+            return cand, u_star, asked_targets_real, labels, metadata, p_real
+    return None, u_star, asked_targets_real, labels, metadata, p_real
 
 
 def _propose_by_cei(
@@ -441,44 +481,53 @@ def _propose_by_cei(
     mode: str,
     n_screen: int,
     system: Optional[System] = None,
-) -> Optional[Candidate]:
+) -> tuple[Optional[Candidate], torch.Tensor]:
     if system is None:
         system = build_system(config)
+    op_dim = system.op_dim
     realized: List[Candidate] = []
     seen: Set[MixtureKey] = set()
     suggestions = torch.rand(n_screen, onehot.shape[1], **TKWARGS)
     for i in range(n_screen):
         j1, j2, x1 = snap_selection(
-            mode, suggestions[i], onehot, scbo_keys,
+            mode, suggestions[i], onehot, set(),
             config.mixture.composition_threshold, config.mixture.min_mole_frac,
             representation=config.bo.chem_representation,
         )
         key = mixture_key_canonical(j1, j2, x1)
-        if key in scbo_keys or key in seen:
+        if key in seen:
             continue
         seen.add(key)
         cand = system.realize(mode, j1, j2, x1, fluids, onehot, config)
         if cand is not None:
             realized.append(cand)
 
+    u_zero = torch.zeros(op_dim, **TKWARGS)
     if not realized:
-        return None
+        return None, u_zero
 
     props_norm = normalizer.to_norm(
         torch.tensor([[c.tc, c.pc] for c in realized], **TKWARGS), clip=True
     )
+    n_u = 64 if op_dim > 0 else 1
+    u_grid = (SobolEngine(dimension=op_dim, scramble=True, seed=derive_seed(8002))
+              .draw(n_u).to(**TKWARGS) if op_dim > 0 else torch.zeros(1, 0, **TKWARGS))
+    p_rep = props_norm.repeat_interleave(n_u, dim=0)
+    u_rep = u_grid.repeat(props_norm.shape[0], 1)
+    pts = torch.cat([p_rep, u_rep], dim=1)
 
-    score = gpc_predict_proba(gpc1_model, gpc1_lik, props_norm)
+    score = gpc_predict_proba(gpc1_model, gpc1_lik, p_rep)
     if gpc2_model is not None:
-        score = score * gpc_predict_proba(gpc2_model, gpc2_lik, props_norm)
+        score = score * gpc_predict_proba(gpc2_model, gpc2_lik, pts)
     if gpr2 is not None and system.is_valid(best_eta):
         try:
             ei = LogExpectedImprovement(gpr2, best_f=best_eta)
             with torch.no_grad():
-                score = score * ei(props_norm.unsqueeze(1)).exp()
+                score = score * ei(pts.unsqueeze(1)).exp()
         except Exception as exc:
             logger.debug("EI term skipped: %s", exc)
 
-    best = realized[int(torch.argmax(score).item())]
+    flat = int(torch.argmax(score).item())
+    best = realized[flat // n_u]
     scbo_keys.add(mixture_key_canonical(best.j1, best.j2, best.x1))
-    return best
+    return best, u_rep[flat]

@@ -55,13 +55,21 @@ python -V   # recorded in the job log so a wrong interpreter is obvious in postm
 # ---- campaign settings -----------------------------------------------------------------
 # Must match across every arm or the results cannot be pooled.
 #
-# One shared resource pot of COST_BUDGET x PROCESS_COST = 100 x 50 = 5000 units. A process
+# One shared resource pot of COST_BUDGET x PROCESS_COST = 400 x 50 = 20000 units. A process
 # evaluation costs 50; a property screen costs LAB_COST. The arms differ in how much of the pot
 # they spend on screens rather than simulations:
 #   one-stage  screens N_INIT chemicals at init, then 1 per proposal; simulates all of them.
 #   two-stage  screens N_SCREEN_INIT chemicals at init and simulates N_SIM_INIT of them, then
 #              buys target_budget (3) screens per proposal.
-export ORC_BO_COST_BUDGET=100
+#
+# 400 evaluations, against nested/'s 100. An evaluation here buys ONE simulation, where nested
+# spent ~386 per evaluation on its inner SCBO, so joint needs far more of them to converge.
+# Truncation is free -- the budget only decides where the trajectory stops, so this run contains
+# the 100- and 200-evaluation runs as prefixes: truncate to 100 for the matched-evaluation
+# comparison against nested, and read the full trajectory for whether joint converges at all.
+# ~1.0 h/seed for one-stage (measured); two-stage is slower per iteration (GPC retrains plus a
+# 61-dim targeting acquisition per proposal) -- check its walltime on a smoke seed first.
+export ORC_BO_COST_BUDGET=400
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0        # free property screening: keeps the trajectory price-independent
 export ORC_BO_N_SCREEN_INIT=150 # chemicals two-stage characterises up front

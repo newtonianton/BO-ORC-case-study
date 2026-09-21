@@ -50,7 +50,7 @@ python -V
 # ---- run settings ----------------------------------------------------------------------
 # 2500-unit pot: 50 process evaluations at 50 units each. Free property screening keeps the
 # trajectory price-independent, so any screen price can be recovered afterwards by re-costing.
-export ORC_BO_COST_BUDGET=50
+export ORC_BO_COST_BUDGET=200   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150 # shared LHS pool; one-stage takes its leading N_INIT

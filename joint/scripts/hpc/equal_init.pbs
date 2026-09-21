@@ -45,7 +45,7 @@ python -V
 
 # Same pot and settings as campaign_v2 / hard_library, EXCEPT the equal start:
 # both arms simulate the first-10 pool chemicals (nested), then loop to the pot.
-export ORC_BO_COST_BUDGET=100
+export ORC_BO_COST_BUDGET=400   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150

@@ -18,7 +18,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-export ORC_BO_COST_BUDGET=50
+export ORC_BO_COST_BUDGET=200   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_LAB_COST=0
 export ORC_BO_PROCESS_COST=50
 # DEPRECATED 2026-09-18: the ORC recuperator is being removed from the cycle model. Every bench

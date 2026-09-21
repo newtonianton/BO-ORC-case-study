@@ -47,7 +47,7 @@ python -V
 # Same pot and settings as the main campaign, so the only difference between the one-hot arms
 # here and bench/campaign_v2 is nothing -- and the only difference from the descriptor arms is
 # the representation. radius_norm 0.05 chosen from the sweep.
-export ORC_BO_COST_BUDGET=100
+export ORC_BO_COST_BUDGET=400   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150

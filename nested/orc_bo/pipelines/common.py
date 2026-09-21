@@ -196,13 +196,16 @@ def format_run_header(
 ) -> str:
     lines = [
         "# ORC-BO run parameters (these must match across seeds before pooling results)",
+        "# architecture: nested -- outer BO over chemistry, inner SCBO over the process "
+        "variables. eta is that chemical's optimised objective, so it is not comparable with "
+        "a joint/ tree.",
         f"# run: stage={stage} mode={mode} backend={config.thermo.backend} "
         f"seed={seed} n_init={n_init} scbo_budget={scbo_budget}",
         f"# dataset: {config.paths.data_csv}",
     ]
     sections = ["orc", "bo", "mixture", "twostage", "thermo"]
     if getattr(config, "system", "orc") != "orc":
-        lines.insert(3, f"# system: {config.system}")
+        lines.append(f"# system: {config.system}")
         sections.append(config.system)
     for section in sections:
         params = asdict(getattr(config, section))

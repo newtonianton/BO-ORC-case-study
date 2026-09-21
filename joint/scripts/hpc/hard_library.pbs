@@ -46,7 +46,7 @@ source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
 python -V
 
 # Same pot and settings as bench/campaign_v2, so the ONLY difference is the fluid library.
-export ORC_BO_COST_BUDGET=100
+export ORC_BO_COST_BUDGET=400   # 4x nested: an evaluation here buys ONE simulation, not an inner SCBO
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150

@@ -18,6 +18,8 @@ logger = get_logger(__name__)
 
 TKWARGS = {"device": "cpu", "dtype": torch.double}
 
+OP_DIM = 3
+
 
 class MembraneResult(NamedTuple):
 
@@ -139,6 +141,37 @@ def _realize(mode: str, j1: int, j2: Optional[int], x1: float, items, feat,
                      ptriple=0.0, x_feat=x_feat)
 
 
+def _op_bounds(cand, simulator: MembraneSimulator, bo: BOConfig) -> Optional[torch.Tensor]:
+    mem = simulator.mem
+    return torch.tensor([[mem.area_lo, mem.thickness_lo, mem.dp_lo],
+                         [mem.area_hi, mem.thickness_hi, mem.dp_hi]], **TKWARGS)
+
+
+def _evaluate(cand, u, simulator: MembraneSimulator, bo: BOConfig
+              ) -> Tuple[float, Tuple[float, ...]]:
+    penalty = simulator.infeasible_penalty
+    box = _op_bounds(cand, simulator, bo)
+    frac = torch.as_tensor(u, **TKWARGS).reshape(-1).clamp(0.0, 1.0)
+
+    lo, hi = box[0], box[1]
+    a_m = float(torch.exp(math.log(float(lo[0]))
+                          + frac[0] * (math.log(float(hi[0])) - math.log(float(lo[0])))))
+    delta = float(torch.exp(math.log(float(lo[1]))
+                            + frac[1] * (math.log(float(hi[1])) - math.log(float(lo[1])))))
+    dp = float(lo[2] + frac[2] * (hi[2] - lo[2]))
+
+    try:
+        r = simulator.simulate(cand.wf, a_m, delta, dp)
+    except Exception as exc:
+        logger.debug("membrane simulate failed for %s at (%.4g, %.4g, %.4g): %s",
+                     cand.name, a_m, delta, dp, exc)
+        return penalty, (a_m, delta, dp)
+
+    if r.g_flux > 0 or r.g_mech > 0:
+        return penalty, (a_m, delta, dp)
+    return r.eta, (a_m, delta, dp)
+
+
 def optimize_module(cand, simulator: MembraneSimulator, bo: BOConfig,
                     seed_offset: int = 0) -> Tuple[float, float, float, float]:
     mem = simulator.mem
@@ -194,12 +227,14 @@ def membrane_system(config: AppConfig) -> System:
         prop_names=("log10PA", "alpha"),
         prop_cols=("log10_PA_barrer", "alpha"),
         op_cols=("A_m_m2", "delta_um", "dp_bar"),
+        op_dim=OP_DIM,
         load_library=load_polymer_library,
         feature_matrix=_feature_matrix,
         realize=_realize,
         measure=_measure,
         make_simulator=lambda cfg: MembraneSimulator(cfg.membrane),
-        inner_optimize=optimize_module_robust,
+        op_bounds=_op_bounds,
+        evaluate=_evaluate,
         infeasible_penalty=lambda simulator: simulator.infeasible_penalty,
         is_valid=lambda eta: eta > config.membrane.infeasible_penalty + 1e-6,
         target_band=_target_band,

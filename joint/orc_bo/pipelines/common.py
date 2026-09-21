@@ -8,6 +8,7 @@ from typing import List, Optional, Set
 import numpy as np
 import torch
 from scipy.stats import qmc
+from torch.quasirandom import SobolEngine
 
 from ..config import AppConfig, ThermoBackend
 from ..geometry import (
@@ -148,6 +149,12 @@ def affords_simulation(writer: "RunWriter", config: AppConfig) -> bool:
     return spent + config.bo.process_cost <= resource_pot(config) + 1e-9
 
 
+def initial_operating_points(op_dim: int, n: int) -> torch.Tensor:
+    if op_dim <= 0 or n <= 0:
+        return torch.zeros((max(0, n), max(0, op_dim)), **TKWARGS)
+    return SobolEngine(op_dim, scramble=True, seed=derive_seed(9101)).draw(n).to(**TKWARGS)
+
+
 def initial_design(
     mode: str,
     fluids: List[Fluid],
@@ -196,13 +203,16 @@ def format_run_header(
 ) -> str:
     lines = [
         "# ORC-BO run parameters (these must match across seeds before pooling results)",
+        "# architecture: joint -- one BO over (chemicals, process variables). eta is the "
+        "objective AT the sampled operating point, NOT a per-chemical optimum, so it is not "
+        "comparable with a nested/ tree.",
         f"# run: stage={stage} mode={mode} backend={config.thermo.backend} "
         f"seed={seed} n_init={n_init} scbo_budget={scbo_budget}",
         f"# dataset: {config.paths.data_csv}",
     ]
     sections = ["orc", "bo", "mixture", "twostage", "thermo"]
     if getattr(config, "system", "orc") != "orc":
-        lines.insert(3, f"# system: {config.system}")
+        lines.append(f"# system: {config.system}")
         sections.append(config.system)
     for section in sections:
         params = asdict(getattr(config, section))
