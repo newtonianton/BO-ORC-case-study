@@ -311,12 +311,14 @@ def test_onestage_spends_exactly_its_resource_pot_when_screening_is_free(tmp_pat
                          name=fluids[j1].name, wf=fluids[j1].name, tc=430.0, pc=3.6e6,
                          ptriple=6.0e3, x_feat=onehot[j1].clone())
 
-    # The pipelines consume the realizer and inner optimizer through the System seam
+    # The pipelines consume the realizer and the evaluator through the System seam
     # (systems/orc.py binds them at orc_system() call time), so common/orc are the patch
-    # points now; onestage.py no longer holds either name.
+    # points; onestage.py no longer holds either name. In the joint architecture the seam is
+    # System.evaluate -- one simulation at a given operating point -- returning
+    # (objective, op_point), not an inner optimiser returning a per-chemical optimum.
     monkeypatch.setattr(common_mod, "realize_candidate", fake_realize)
-    monkeypatch.setattr(orc_system_mod, "optimize_operating_conditions_robust",
-                        lambda *a, **k: (0.10, 5.0, 1.0))
+    monkeypatch.setattr(orc_system_mod, "_evaluate",
+                        lambda *a, **k: (0.10, (5.0, 1.0)))
 
     pot = n_evals * process_cost
     cfg = _pure_config(cost_budget=float(n_evals), process_cost=process_cost, lab_cost=0.0)
@@ -325,10 +327,14 @@ def test_onestage_spends_exactly_its_resource_pot_when_screening_is_free(tmp_pat
     with open(result.outdir / "scbo_results.csv", newline="", encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
     assert len(rows) == n_evals
-    # One screen per chemical simulated. They are not one-per-row: the initial design realizes
-    # its whole batch before the first row is written, so that batch's screens are attributed
-    # to row 1. The total is the invariant that matters.
-    assert sum(int(r["screens"]) for r in rows) == n_evals
+    # One screen per DISTINCT chemical simulated. Under the joint architecture a chemical may
+    # be revisited at a different operating point, and a revisit buys no new property
+    # knowledge, so screens track distinct chemicals rather than rows. They are also not
+    # one-per-row: the initial design realizes its whole batch before the first row is
+    # written, so that batch's screens land on row 1. The total is the invariant.
+    distinct = len({r["mixture"] for r in rows})
+    assert sum(int(r["screens"]) for r in rows) == distinct
+    assert distinct <= n_evals
     assert float(rows[-1]["cost"]) == pot              # exactly the pot, never over
 
     # Same pot, but each screen now costs 5: 55 per evaluation, so fewer fit.
@@ -370,10 +376,10 @@ def test_onestage_init_refills_and_failed_inits_are_free(tmp_path, monkeypatch):
     # The initial design is built in common.initial_design (shared with two-stage), so the
     # realizer must be stubbed there rather than on the one-stage module.
     monkeypatch.setattr(common_mod, "realize_candidate", fake_realize)
-    # The inner optimizer is consumed through the System seam (systems/orc.py), so that
-    # module is the patch point now.
-    monkeypatch.setattr(orc_system_mod, "optimize_operating_conditions_robust",
-                        lambda *a, **k: (0.10, 5.0, 1.0))
+    # The evaluator is consumed through the System seam (systems/orc.py), so that module is
+    # the patch point.
+    monkeypatch.setattr(orc_system_mod, "_evaluate",
+                        lambda *a, **k: (0.10, (5.0, 1.0)))
 
     # cost_budget == n_init -> scbo_budget 0, so the OPT loop stops immediately and we isolate
     # the init phase. HEOS backend keeps ORCSimulator construction REFPROP-independent.
@@ -414,10 +420,12 @@ def test_nested_init_makes_both_arms_simulate_the_identical_initial_set(tmp_path
                          name=fluids[j1].name, wf=fluids[j1].name, tc=380.0 + 7.0 * j1,
                          pc=3.0e6 + 1e4 * j1, ptriple=6.0e3, x_feat=onehot[j1].clone())
 
-    # Per-fluid outcome so row equality is a real check, not a constant coincidence.
+    # Per-fluid outcome so row equality is a real check, not a constant coincidence. The stub
+    # ignores the operating point, so identical INIT rows also require both arms to draw the
+    # same initial operating points -- which they do, from one shared seeded Sobol block.
     monkeypatch.setattr(common_mod, "realize_candidate", fake_realize)
-    monkeypatch.setattr(orc_system_mod, "optimize_operating_conditions_robust",
-                        lambda wf, pc, ptr, sim, bo: (0.05 + 1e-4 * (hash(wf) % 97), 5.0, 1.0))
+    monkeypatch.setattr(orc_system_mod, "_evaluate",
+                        lambda cand, u, sim, bo: (0.05 + 1e-4 * (hash(cand.wf) % 97), (5.0, 1.0)))
 
     n_init = 4
     base = _pure_config(n_screen_init=12, cost_budget=float(n_init),

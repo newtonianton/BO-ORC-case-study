@@ -1,0 +1,212 @@
+"""Tests for the joint architecture: process variables are outer search dimensions.
+
+These pin the properties that separate joint/ from nested/. The nested tree solves the
+operating point per chemical with an inner SCBO; here it is part of one BO loop over
+(chemicals, process variables), which changes what a search space looks like, what a
+"screen" counts, and when a chemical may be revisited.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import torch
+
+from orc_bo.config import AppConfig
+from orc_bo.pipelines import common as common_mod
+from orc_bo.pipelines import onestage as onestage_mod
+from orc_bo.pipelines.common import Candidate
+from orc_bo.pipelines.twostage import _refine_operating_point
+from orc_bo.systems import build_system
+from orc_bo.systems import orc as orc_system_mod
+from orc_bo.targeting import fit_target_gp
+
+DATA_CSV = Path(__file__).resolve().parents[1] / "orc_bo" / "data" / "Joback_Refrigerants.csv"
+
+
+def _heos_config(**bo_kwargs) -> AppConfig:
+    base = AppConfig()
+    return replace(base,
+                   bo=replace(base.bo, **bo_kwargs),
+                   thermo=replace(base.thermo, backend="HEOS"))
+
+
+def _hexane(cfg: AppConfig):
+    system = build_system(cfg)
+    fluids = system.load_library(DATA_CSV)
+    feat = system.feature_matrix(fluids, cfg)
+    idx = {f.name: i for i, f in enumerate(fluids)}
+    cand = system.realize("pure", idx["n-Hexane"], None, 1.0, fluids, feat, cfg)
+    return system, system.make_simulator(cfg), cand
+
+
+def test_orc_op_bounds_are_ordered_and_inside_the_physical_envelope():
+    """The derived box must sit inside the fluid's own triple-to-critical envelope, with
+    lo < hi on both variables. A box escaping the envelope would ask the simulator for
+    states the fluid cannot occupy."""
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+    box = system.op_bounds(cand, simulator, cfg.bo)
+
+    assert box.shape == (2, system.op_dim)
+    ptr_bar, pcrit_bar = 1.01 * cand.ptriple / 1e5, 0.99 * cand.pc / 1e5
+    for dim in range(system.op_dim):
+        lo, hi = float(box[0][dim]), float(box[1][dim])
+        assert lo < hi
+        assert ptr_bar <= lo and hi <= pcrit_bar
+
+
+def test_fractions_map_linearly_onto_the_box_corners():
+    """u is a position in the chemical's own window, interpolated LINEARLY in pressure (the
+    measured choice: linear beat log on feasibility, smoothness and a real qLogEI loop)."""
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+    box = system.op_bounds(cand, simulator, cfg.bo)
+
+    lo = torch.zeros(system.op_dim, dtype=torch.double)
+    hi = torch.ones(system.op_dim, dtype=torch.double)
+    _, op_lo = system.evaluate(cand, lo, simulator, cfg.bo)
+    _, op_hi = system.evaluate(cand, hi, simulator, cfg.bo)
+    mid = system.evaluate(cand, 0.5 * torch.ones(system.op_dim, dtype=torch.double),
+                          simulator, cfg.bo)[1]
+
+    for dim in range(system.op_dim):
+        assert op_lo[dim] == float(box[0][dim])
+        assert op_hi[dim] == float(box[1][dim])
+        assert abs(mid[dim] - 0.5 * (float(box[0][dim]) + float(box[1][dim]))) < 1e-9
+
+
+def test_pressure_ordering_violation_is_rejected_without_a_simulation(monkeypatch):
+    """p_cond >= p_evap is knowable from the proposal alone, so it must cost no simulator
+    call. The evaluation is still charged by the pipeline -- that is the pot invariant in
+    test_cost_model -- but the expensive part is skipped."""
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+
+    calls = {"n": 0}
+    real_simulate = simulator.simulate
+
+    def counting_simulate(*a, **k):
+        calls["n"] += 1
+        return real_simulate(*a, **k)
+
+    monkeypatch.setattr(simulator, "simulate", counting_simulate)
+
+    # Bottom of the evaporator range against the top of the condenser range: for any fluid
+    # whose two ranges overlap this inverts the cycle.
+    u = torch.tensor([0.0, 1.0], dtype=torch.double)
+    eta, (p_evap, p_cond) = system.evaluate(cand, u, simulator, cfg.bo)
+
+    assert p_cond >= p_evap
+    assert not system.is_valid(eta)
+    assert eta == simulator.orc.infeasible_penalty
+    assert calls["n"] == 0
+
+
+def test_op_bounds_are_cached_per_chemical():
+    """Revisiting a chemical is now routine, and deriving its box costs four saturation
+    lookups, so the box must be computed once per chemical rather than per evaluation."""
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+    orc_system_mod.reset_box_cache()
+
+    first = system.op_bounds(cand, simulator, cfg.bo)
+    second = system.op_bounds(cand, simulator, cfg.bo)
+    assert first is second
+
+
+def test_onestage_searches_chemistry_and_process_variables_jointly(tmp_path, monkeypatch):
+    """The acquisition box spans feat_dim + op_dim. In nested/ it is feat_dim alone: the
+    process variables never enter the outer search."""
+    seen = {}
+    real_optimize_acqf = onestage_mod.optimize_acqf
+
+    def capture(*args, **kwargs):
+        seen["width"] = kwargs["bounds"].shape[-1]
+        return real_optimize_acqf(*args, **kwargs)
+
+    monkeypatch.setattr(onestage_mod, "optimize_acqf", capture)
+    monkeypatch.setattr(orc_system_mod, "_evaluate", lambda *a, **k: (0.10, (5.0, 1.0)))
+
+    cfg = _heos_config(cost_budget=6.0, process_cost=10.0, lab_cost=0.0)
+    onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
+                              outdir=tmp_path, config=cfg)
+
+    system = build_system(cfg)
+    fluids = system.load_library(DATA_CSV)
+    feat_dim = system.feature_matrix(fluids, cfg).shape[1]
+    assert seen["width"] == feat_dim + system.op_dim
+
+
+def test_a_chemical_may_be_revisited_at_a_different_operating_point(tmp_path, monkeypatch):
+    """The single easiest thing to regress. nested/ excludes already-evaluated chemicals from
+    the snap, which under joint search would strand every chemical at the one operating point
+    it happened to be tried at -- and would exhaust the library in |library| evaluations."""
+    exclusions = []
+    real_snap = onestage_mod.snap_selection
+
+    def capture_snap(mode, x_suggest, feat, evaluated, *a, **k):
+        exclusions.append(set(evaluated))
+        return real_snap(mode, x_suggest, feat, evaluated, *a, **k)
+
+    monkeypatch.setattr(onestage_mod, "snap_selection", capture_snap)
+    monkeypatch.setattr(orc_system_mod, "_evaluate", lambda *a, **k: (0.10, (5.0, 1.0)))
+
+    cfg = _heos_config(cost_budget=8.0, process_cost=10.0, lab_cost=0.0)
+    onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
+                              outdir=tmp_path, config=cfg)
+
+    # The initial design legitimately excludes its own earlier draws so it does not spend the
+    # init budget on one fluid; the OPT proposals must not exclude anything.
+    assert exclusions, "snap_selection was never reached"
+    assert exclusions[-1] == set(), "the OPT loop must not exclude already-evaluated chemicals"
+
+
+def test_refining_the_operating_point_beats_carrying_the_proposal_forward():
+    """Two-stage picks (property target, operating point) jointly, then targeting returns a
+    chemical that is generally NOT at the target. Re-solving for the operating point against
+    the chemical actually obtained is free, and must beat keeping the proposal's."""
+    torch.manual_seed(0)
+    cfg = _heos_config()
+    system, simulator, cand = _hexane(cfg)
+
+    # A surrogate over (properties, operating point) with a known optimum at u = (0.6, 0.3).
+    y_norm = torch.tensor([0.4, 0.55], dtype=torch.double)
+    u_train = torch.rand(48, 2, dtype=torch.double)
+    optimum = torch.tensor([0.6, 0.3], dtype=torch.double)
+    y_train = (-((u_train - optimum) ** 2).sum(dim=1)).reshape(-1, 1)
+    x_train = torch.cat([y_norm.expand(48, -1), u_train], dim=1)
+    gpr2 = fit_target_gp(x_train, y_train)
+
+    bad_fallback = torch.tensor([0.05, 0.95], dtype=torch.double)
+    refined = _refine_operating_point(None, None, gpr2, float(y_train.max()) - 0.05,
+                                      y_norm, 2, system, bad_fallback)
+
+    assert refined.shape == (2,)
+    assert torch.all((refined >= 0) & (refined <= 1))
+    assert torch.norm(refined - optimum) < torch.norm(bad_fallback - optimum)
+
+
+def test_refinement_falls_back_when_there_is_nothing_to_refine_against():
+    """Before either surrogate exists there is no signal to choose an operating point, so the
+    proposal's own value must be kept rather than an arbitrary grid point."""
+    cfg = _heos_config()
+    system, _, _ = _hexane(cfg)
+    fallback = torch.tensor([0.11, 0.22], dtype=torch.double)
+    out = _refine_operating_point(None, None, None, 0.1, torch.tensor([0.5, 0.5],
+                                  dtype=torch.double), 2, system, fallback)
+    assert torch.equal(out, fallback)
+
+
+def test_initial_operating_points_are_shared_and_deterministic():
+    """Both arms draw their initial operating points from one seeded block, so an equal-start
+    ablation compares like with like; a fresh draw per arm would reintroduce exactly the
+    disjoint-initial-design confound that invalidated bench/hpc_campaign."""
+    a = common_mod.initial_operating_points(2, 5)
+    b = common_mod.initial_operating_points(2, 5)
+    assert a.shape == (5, 2)
+    assert torch.equal(a, b)
+    assert torch.all((a >= 0) & (a <= 1))
+    # A shorter request is the leading slice of a longer one, so arms taking different counts
+    # still agree on the points they share.
+    assert torch.equal(common_mod.initial_operating_points(2, 3), a[:3])
