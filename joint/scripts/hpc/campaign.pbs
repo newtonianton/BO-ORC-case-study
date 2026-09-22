@@ -81,14 +81,22 @@ export ORC_BO_N_SIM_INIT=10     # how many of those it simulates (maximin spread
 export ORC_BO_RECUPERATOR=0
 export ORC_BO_GRID_POLISH=1     # earns its cost: dropping it moved eta by up to 1.03 pp
 # step8_proposal is left at its default (inverse -- the paper's method).
-# The reach radius is now DERIVED from the screen pool rather than fixed. The old
-# ORC_BO_RADIUS_NORM=0.05 came from bench/radius_sweep when a seed realised ~47 chemicals; at
-# N_SCREEN_INIT=150 that radius covers 150*pi*0.05^2 ~ 1.18 of the unit property box -- more
-# than all of it -- so every target was pre-reached and targeting never ran. Measured on the
-# first joint campaign: 100% of pure targets and 92% of mixture targets pre-reached, and
-# twostage_pure bought ZERO loop screens in all 50 seeds. Solving for a coverage fraction
-# instead keeps the radius and the pool size in step however either changes: at 150 screened
-# chemicals this gives ~0.021.
+# The reach radius is now DERIVED from the screen pool rather than fixed, because a FIXED radius
+# is calibrated to a budget. ORC_BO_RADIUS_NORM=0.05 was chosen by bench/radius_sweep at
+# N_SCREEN_INIT=150 and is right for nested: over nested's ~47 evaluations the pool never grows
+# enough for radius-0.05 discs to cover the property box, and campaign_v2's mixture seeds buy
+# loop screens evenly to the last evaluation (screens per eighth of the OPT phase, median over
+# 50 seeds: 7 11 16 15 9 10 11 18). Joint runs 400 evaluations against the same finite space, so
+# the pool DOES saturate -- and the first joint campaign shows targeting switching off a quarter
+# of the way in and never coming back (37 21 3 0 0 0 0 0; 34/50 seeds bought nothing in the
+# final eighth). Solving for a constant coverage fraction instead keeps the radius shrinking as
+# the pool grows: ~0.021 at 150 screened, ~0.017 at 210.
+#
+# NOT fixed by this, and not a radius problem at all: twostage_PURE buys zero loop screens in
+# every seed of both architectures (50/50 campaign_v2, 38/38 joint) because N_SCREEN_INIT=150
+# exceeds the 61-fluid pure library -- Stage 1 characterises the whole library, so there is
+# nothing left for targeting to buy. Two-stage pure cannot show an information advantage by
+# construction; judge it on representation only.
 #
 # Do NOT set ORC_BO_RADIUS_NORM here -- it pins radius_mode to "fixed" and reinstates the bug.
 export ORC_BO_RADIUS_COVERAGE=0.2
