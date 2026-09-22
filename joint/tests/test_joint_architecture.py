@@ -7,6 +7,9 @@ operating point per chemical with an inner SCBO; here it is part of one BO loop 
 """
 from __future__ import annotations
 
+import csv
+import math
+
 from dataclasses import replace
 from pathlib import Path
 
@@ -294,6 +297,78 @@ def test_gpr2_is_fitted_on_failed_evaluations_too():
     assert float(mu[4:].mean()) < float(mu[:4].mean()), \
         "GPR2 must rank measured failures below measured successes"
     assert float(mu[4:].mean()) < 0.0, "measured failures must predict below zero"
+
+
+def test_the_init_extends_until_something_is_feasible(tmp_path, monkeypatch):
+    """A BO loop with no feasible observation has nothing to optimise: the GP has no variance,
+    the acquisition is flat, and its argmax is whatever the grid happens to put first. Measured
+    on the first joint campaign: 12% of two-stage mixture seeds started that way, and two of
+    them then spent all 400 evaluations at a SINGLE operating point. So the initial design must
+    extend rather than hand the loop a dead dataset."""
+    penalty = AppConfig().orc.infeasible_penalty
+    n_init = 4
+    calls = {"n": 0}
+
+    def late_feasible(cand, u, sim, bo):
+        # Nothing feasible until after the nominal design is exhausted.
+        calls["n"] += 1
+        return (0.09 if calls["n"] > n_init else penalty), (5.0, 1.0)
+
+    monkeypatch.setattr(orc_system_mod, "_evaluate", late_feasible)
+
+    cfg = _heos_config(cost_budget=20.0, process_cost=10.0, lab_cost=0.0)
+    result = onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=n_init,
+                                       outdir=tmp_path, config=cfg)
+    with open(result.outdir / "scbo_results.csv", newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    init = [r for r in rows if r["phase"] == "INIT"]
+    assert len(init) > n_init, "the design must extend past n_init when nothing is feasible"
+    assert any(float(r["eta"]) > 0 for r in init), "it must extend UNTIL something is feasible"
+    # And it must stop as soon as it has one, not run the whole reserve.
+    assert sum(1 for r in init if float(r["eta"]) > 0) == 1
+
+
+def test_the_reserve_is_not_screened_unless_it_is_used(tmp_path, monkeypatch):
+    """The reserve is drawn lazily. Realizing it up front would screen -- and so charge for --
+    chemicals that are never simulated, which at lab_cost > 0 is paying for knowledge not
+    bought."""
+    realized = []
+    real_realize = common_mod.realize_candidate
+
+    def counting_realize(mode, j1, j2, x1, fluids, onehot, config):
+        realized.append((j1, j2, x1))
+        return real_realize(mode, j1, j2, x1, fluids, onehot, config)
+
+    monkeypatch.setattr(common_mod, "realize_candidate", counting_realize)
+    monkeypatch.setattr(orc_system_mod, "_evaluate", _varying_evaluate)   # feasible at once
+
+    n_init = 4
+    cfg = _heos_config(cost_budget=float(n_init), process_cost=10.0, lab_cost=0.0)
+    onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=n_init,
+                              outdir=tmp_path, config=cfg)
+    assert len(realized) == n_init, \
+        f"reserve was realized despite a feasible init ({len(realized)} realize calls)"
+
+
+def test_reach_radius_tracks_the_screen_pool_size():
+    """A fixed radius does not survive a change in pool size. radius_norm=0.05 was tuned at ~47
+    screened chemicals; at 150 it covers more than the whole property box, so every target is
+    pre-reached and targeting never runs -- measured at 100% of pure targets in the first joint
+    campaign. Deriving it from a coverage fraction keeps the two settings in step."""
+    from orc_bo.pipelines.twostage import effective_radius
+    ts = AppConfig().twostage
+    assert ts.radius_mode == "adaptive"
+
+    r47, r150 = effective_radius(ts, 47), effective_radius(ts, 150)
+    assert r150 < r47, "a bigger pool must give a smaller radius"
+    for n in (47, 150, 250):
+        covered = n * math.pi * effective_radius(ts, n) ** 2
+        assert abs(covered - ts.radius_coverage) < 1e-9, "coverage must be held constant"
+    # The old fixed value over-covers the box at the campaign's pool size.
+    assert 150 * math.pi * 0.05 ** 2 > 1.0
+
+    fixed = replace(ts, radius_mode="fixed", radius_norm=0.05)
+    assert effective_radius(fixed, 150) == 0.05, "an explicit radius must still be honoured"
 
 
 def test_initial_operating_points_are_shared_and_deterministic():

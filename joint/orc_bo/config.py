@@ -97,6 +97,8 @@ class TwoStageConfig:
 
     target_budget: int = 3
     radius_norm: float = 0.15
+    radius_mode: str = "adaptive"
+    radius_coverage: float = 0.2
     
     gpc_feasibility_threshold: float = 0.5
     
@@ -225,7 +227,17 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
 
     radius = os.environ.get("ORC_BO_RADIUS_NORM")
     if radius:
-        config = replace(config, twostage=replace(config.twostage, radius_norm=float(radius)))
+        config = replace(config, twostage=replace(config.twostage,
+                                                  radius_norm=float(radius), radius_mode="fixed"))
+
+    radius_mode = os.environ.get("ORC_BO_RADIUS_MODE")
+    if radius_mode:
+        config = replace(config, twostage=replace(config.twostage, radius_mode=radius_mode))
+
+    radius_coverage = os.environ.get("ORC_BO_RADIUS_COVERAGE")
+    if radius_coverage:
+        config = replace(config, twostage=replace(config.twostage,
+                                                  radius_coverage=float(radius_coverage)))
 
     n_screen = os.environ.get("ORC_BO_N_SCREEN_INIT")
     if n_screen:

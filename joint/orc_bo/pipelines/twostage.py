@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Set
@@ -45,6 +46,21 @@ logger = get_logger(__name__)
 PROP_NAMES = ("Tc", "Pc")
 
 
+def effective_radius(ts, n_screened: int) -> float:
+    """Reach radius in the normalised 2-D property box.
+
+    Fixed radii do not survive a change in pool size. ``radius_norm=0.05`` was tuned when a
+    seed realised ~47 chemicals; at ``n_screen_init=150`` the same radius covers
+    ``150*pi*0.05**2 ~ 1.18`` of a unit box -- more than all of it -- so every target is
+    pre-reached, targeting never runs, and two-stage buys no information at all (measured:
+    100% of pure targets, 92% of mixture). Solving for a coverage fraction instead keeps the
+    two settings in step however either is changed.
+    """
+    if ts.radius_mode != "adaptive" or n_screened <= 0:
+        return ts.radius_norm
+    return math.sqrt(max(ts.radius_coverage, 1e-6) / (math.pi * n_screened))
+
+
 def _refine_operating_point(
     gpc2_model,
     gpc2_lik,
@@ -54,12 +70,16 @@ def _refine_operating_point(
     op_dim: int,
     system: System,
     fallback: torch.Tensor,
+    iteration: int = 0,
     n_grid: int = 2048,
 ) -> torch.Tensor:
     if op_dim <= 0 or (gpc2_model is None and gpr2 is None):
         return fallback
+    # Re-scrambled every iteration. A constant seed reuses the same 2048 points for the life
+    # of the run, so a flat or barely-moving score returns an identical argmax every call --
+    # one dead seed spent all 390 of its evaluations at a single operating point.
     grid = SobolEngine(dimension=op_dim, scramble=True,
-                       seed=derive_seed(8101)).draw(n_grid).to(**TKWARGS)
+                       seed=derive_seed(8101) + iteration).draw(n_grid).to(**TKWARGS)
     pts = torch.cat([y_norm.reshape(1, -1).expand(n_grid, -1), grid], dim=1)
     score = torch.ones(n_grid, **TKWARGS)
     if gpc2_model is not None:
@@ -171,10 +191,14 @@ def run_twostage(
 
     tc_band, pc_bounds = system.target_band(normalizer, config)
 
+    radius = effective_radius(ts, len(screened))
+    logger.info("[%s] reach radius %.4f (%s, %d screened chemicals, coverage target %.2f)",
+                PHASE_TARGET, radius, ts.radius_mode, len(screened), ts.radius_coverage)
+
     asked_targets_real = _sample_band(ts.n_property_targets, tc_band, pc_bounds, lhs=True, seed=seed)
     flags, _, _ = success_mask(
         normalizer.to_norm(p_real, clip=False),
-        normalizer.to_norm(asked_targets_real, clip=False), ts.radius_norm,
+        normalizer.to_norm(asked_targets_real, clip=False), radius,
     )
     labels = torch.tensor([[1.0 if f else 0.0] for f in flags], **TKWARGS)
     num_reached = int(sum(flags))
@@ -189,14 +213,21 @@ def run_twostage(
                     resource_pot(config), config.bo.cost_budget, config.bo.process_cost,
                     n_lab, cost_offset)
 
+    # Draw up to twice the nominal initial design. Only the leading n_sim_init are simulated
+    # unconditionally; the remainder are a reserve, drawn on only while no feasible evaluation
+    # has been seen. Entering the BO loop with nothing feasible leaves the surrogates with no
+    # variance to fit, which locks the operating-point choice -- measured at 12% of mixture
+    # seeds, 2 of which then wasted all 400 evaluations at one point.
     n_sim_init = min(ts.required_valid_init, len(screened))
+    n_reserve = min(2 * n_sim_init, len(screened))
     if ts.init_selection == "nested":
-        init_cands: List[Candidate] = list(screened[:n_sim_init])
+        init_cands: List[Candidate] = list(screened[:n_reserve])
         logger.info("[%s] simulating the first %d of %d screened chemicals (nested / "
-                    "equal-start)", PHASE_INIT, len(init_cands), len(screened))
+                    "equal-start), reserve to %d", PHASE_INIT, n_sim_init, len(screened),
+                    n_reserve)
     else:
         p_norm_screened = normalizer.to_norm(p_real, clip=False)
-        chosen_pts = greedy_maximin(None, p_norm_screened, k=n_sim_init)
+        chosen_pts = greedy_maximin(None, p_norm_screened, k=n_reserve)
         init_cands = []
         taken: Set[int] = set()
         for pt in chosen_pts:
@@ -207,7 +238,8 @@ def run_twostage(
                     init_cands.append(screened[idx])
                     break
         logger.info("[%s] simulating %d of %d screened chemicals (maximin spread in "
-                    "property space)", PHASE_INIT, len(init_cands), len(screened))
+                    "property space), reserve to %d", PHASE_INIT, n_sim_init, len(screened),
+                    n_reserve)
 
     best_eta = -float("inf")
     best_name = "(none)"
@@ -224,11 +256,17 @@ def run_twostage(
                    prop_cols=system.prop_cols, op_cols=system.op_cols) as writer:
         order = 0
         u_init = initial_operating_points(system.op_dim, len(init_cands))
-        for cand, u in zip(init_cands, u_init):
+        for i, (cand, u) in enumerate(zip(init_cands, u_init)):
+            if i >= n_sim_init and any(system.is_valid(e) for e in scbo_eta):
+                break
             if not affords_simulation(writer, config):
                 logger.info("[%s] resource exhausted before the initial design was finished "
                             "(%.1f spent)", PHASE_INIT, writer.cost)
                 break
+            if i == n_sim_init:
+                logger.info("[%s] no feasible evaluation in the first %d; drawing on the "
+                            "reserve rather than entering the loop with no signal",
+                            PHASE_INIT, n_sim_init)
             eta, op_point = system.evaluate(cand, u, simulator, config.bo)
             order += 1
             n_scbo += 1
@@ -246,6 +284,7 @@ def run_twostage(
             writer, order, fluids, onehot, scbo_keys, evaluated_mixtures, metadata, p_real,
             normalizer, asked_targets_real, labels, simulator, config, best_eta, best_name,
             scbo_props, scbo_u, scbo_eta, system_budget=scbo_budget, mode=mode, system=system,
+            radius=radius,
         )
         trailing = writer.flush_screens()
         if trailing:
@@ -302,6 +341,7 @@ def _exploitation_loop(
     mode: str = "mixture",
     n_screen: int = 64,
     system: Optional[System] = None,
+    radius: float = 0.05,
 ) -> tuple[float, str, int]:
     ts = config.twostage
     if system is None:
@@ -323,6 +363,7 @@ def _exploitation_loop(
 
     budget = system_budget
     failures = 0
+    iteration = 0
     while ts.failure_allowance <= 0 or failures < ts.failure_allowance:
         if config.bo.cost_budget is not None:
             if not affords_simulation(writer, config):
@@ -331,6 +372,7 @@ def _exploitation_loop(
                 break
         elif budget <= 0:
             break
+        iteration += 1
         op_dim = system.op_dim
         gpc2_model = gpc2_lik = gpr2 = None
         if scbo_props:
@@ -350,7 +392,8 @@ def _exploitation_loop(
              p_real) = _propose_by_inverse_design(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, evaluated_mixtures, metadata, p_real, asked_targets_real, labels,
-                normalizer, config, mode, writer, system=system,
+                normalizer, config, mode, writer, system=system, radius=radius,
+                iteration=iteration,
             )
             x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)
             gpc1_model, gpc1_lik = train_gpc(x_gpc, y_gpc, steps=ts.gpc_steps, lr=ts.gpc_lr)
@@ -372,7 +415,7 @@ def _exploitation_loop(
         y_chosen = normalizer.to_norm(
             torch.tensor([[chosen.tc, chosen.pc]], **TKWARGS), clip=True).reshape(-1)
         u = _refine_operating_point(gpc2_model, gpc2_lik, gpr2, best_eta, y_chosen,
-                                    op_dim, system, u_star)
+                                    op_dim, system, u_star, iteration=iteration)
 
         eta, op_point = system.evaluate(chosen, u, simulator, config.bo)
         order += 1
@@ -414,6 +457,8 @@ def _propose_by_inverse_design(
     writer: RunWriter,
     n_grid: int = 8192,
     system: Optional[System] = None,
+    radius: float = 0.05,
+    iteration: int = 0,
 ) -> tuple[Optional[Candidate], torch.Tensor, torch.Tensor, torch.Tensor, List[MixtureKey],
            torch.Tensor]:
     ts = config.twostage
@@ -422,7 +467,7 @@ def _propose_by_inverse_design(
     op_dim = system.op_dim
 
     grid = SobolEngine(dimension=2 + op_dim, scramble=True,
-                       seed=derive_seed(8001)).draw(n_grid).to(**TKWARGS)
+                       seed=derive_seed(8001) + iteration).draw(n_grid).to(**TKWARGS)
     grid_p, grid_u = grid[:, :2], grid[:, 2:]
     score = gpc_predict_proba(gpc1_model, gpc1_lik, grid_p)
     if gpc2_model is not None:
@@ -440,7 +485,7 @@ def _propose_by_inverse_design(
 
     metadata, p_real, evaluated_mixtures, results = run_targeting(
         p_star_real, metadata, p_real, normalizer, onehot, evaluated_mixtures,
-        fluids, config, radius=ts.radius_norm, budget_per_target=ts.target_budget, mode=mode,
+        fluids, config, radius=radius, budget_per_target=ts.target_budget, mode=mode,
         measure=lambda sel: system.measure(sel, fluids, config),
     )
 

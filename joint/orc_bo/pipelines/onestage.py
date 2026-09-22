@@ -123,6 +123,12 @@ def run_onestage(
                 n_init, scbo_budget, seed)
 
     evaluated_mixtures: Set[MixtureKey] = set()
+    # Chemicals the backend cannot build at all. Distinct from evaluated_mixtures: an
+    # evaluated chemical must stay selectable, since revisiting it at a new operating point is
+    # the point of searching (X, d) jointly. One that cannot be realised can never yield a
+    # result at ANY operating point, and with nothing excluding it the acquisition will
+    # re-propose it indefinitely -- one seed burned all 1520 attempts on 24 evaluations.
+    unrealizable: Set[MixtureKey] = set()
     x_train_rows: List[torch.Tensor] = []
     y_train_vals: List[float] = []
     sequence: List[str] = []
@@ -144,12 +150,31 @@ def run_onestage(
                    lab_cost=config.bo.lab_cost,
                    prop_cols=system.prop_cols, op_cols=system.op_cols) as writer:
         order = 0
+        u_init = initial_operating_points(op_dim, 2 * n_init)
         design = initial_design(mode, fluids, feat, config, seed, n_init,
                                 evaluated_mixtures, realize=system.realize)
-        u_init = initial_operating_points(op_dim, len(design))
-        for cand, u in zip(design, u_init):
+        for i, cand in enumerate(design):
             order += 1
-            evaluate_and_record(writer, PHASE_INIT, order, cand, u)
+            evaluate_and_record(writer, PHASE_INIT, order, cand, u_init[i])
+
+        # Entering the loop with no feasible observation leaves the GP with no variance to
+        # fit, so the acquisition is flat and the search degenerates. Extend the design until
+        # something is feasible. Drawn lazily: asking initial_design for the reserve up front
+        # would realize -- and so screen, and so charge for -- chemicals never simulated.
+        # Re-deriving the same LHS prefix is free, since a screen keys on the distinct
+        # chemical and those are already in the cache.
+        if design and not any(system.is_valid(e) for e in y_train_vals):
+            logger.info("[%s] no feasible evaluation in the first %d; drawing on a reserve "
+                        "rather than entering the loop with no signal", PHASE_INIT, len(design))
+            extended = initial_design(mode, fluids, feat, config, seed, 2 * n_init, set(),
+                                      realize=system.realize)
+            for i in range(len(design), len(extended)):
+                if any(system.is_valid(e) for e in y_train_vals):
+                    break
+                if not affords_simulation(writer, config):
+                    break
+                order += 1
+                evaluate_and_record(writer, PHASE_INIT, order, extended[i], u_init[i])
 
         if not y_train_vals:
             raise RuntimeError("No initial candidates could be realized")
@@ -188,11 +213,13 @@ def run_onestage(
                 logger.info("[%s] every evaluation so far returned the same value; the GP has "
                             "no variance to fit, so drawing a Sobol point instead of "
                             "optimising a flat acquisition", PHASE_OPT)
-            j1, j2, x1 = _select(mode, x_next[:feat_dim], feat, set(), threshold, min_frac,
-                                 config)
-            evaluated_mixtures.add(mixture_key_canonical(j1, j2, x1))
+            j1, j2, x1 = _select(mode, x_next[:feat_dim], feat, unrealizable, threshold,
+                                 min_frac, config)
+            key = mixture_key_canonical(j1, j2, x1)
+            evaluated_mixtures.add(key)
             cand = system.realize(mode, j1, j2, x1, fluids, feat, config)
             if cand is None:
+                unrealizable.add(key)
                 continue
             if not affords_simulation(writer, config):
                 spent = writer.flush_screens()

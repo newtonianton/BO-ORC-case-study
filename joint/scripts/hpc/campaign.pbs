@@ -13,14 +13,15 @@
 # Smoke (1 task):    qsub -J 1-1 scripts/hpc/campaign.pbs
 # Cap concurrency:   qsub -J 1-80%20 scripts/hpc/campaign.pbs
 # Resubmit stragglers: pass a comma-separated index list, e.g. qsub -J 7-7 ... per missing seed
-#   (a seed is complete iff its summary.txt contains "n_loop_screens").
+#   (a seed is complete iff its summary.txt contains "total cost spent" -- the resume guard
+#    below skips those automatically, so a plain resubmit tops up only what is missing).
 #
 # See scripts/hpc/README.md for the one-time environment and REFPROP setup.
 
 #PBS -N orcbo_campaign
 #PBS -J 1-80
 #PBS -l select=1:ncpus=1:mem=8gb
-#PBS -l walltime=12:00:00
+#PBS -l walltime=24:00:00
 #PBS -j oe
 #PBS -o logs/
 
@@ -80,11 +81,17 @@ export ORC_BO_N_SIM_INIT=10     # how many of those it simulates (maximin spread
 export ORC_BO_RECUPERATOR=0
 export ORC_BO_GRID_POLISH=1     # earns its cost: dropping it moved eta by up to 1.03 pp
 # step8_proposal is left at its default (inverse -- the paper's method).
-# radius_norm chosen from bench/radius_sweep (2026-08-09, 8 seeds): 0.05 is the largest radius
-# at which two-stage screens throughout the run in every seed (median 42 loop screens vs ~10 at
-# 0.10/0.15), without the over-aggressive 0.02 (median 101, worst eta). It is the setting where
-# two-stage genuinely behaves like two-stage.
-export ORC_BO_RADIUS_NORM=0.05
+# The reach radius is now DERIVED from the screen pool rather than fixed. The old
+# ORC_BO_RADIUS_NORM=0.05 came from bench/radius_sweep when a seed realised ~47 chemicals; at
+# N_SCREEN_INIT=150 that radius covers 150*pi*0.05^2 ~ 1.18 of the unit property box -- more
+# than all of it -- so every target was pre-reached and targeting never ran. Measured on the
+# first joint campaign: 100% of pure targets and 92% of mixture targets pre-reached, and
+# twostage_pure bought ZERO loop screens in all 50 seeds. Solving for a coverage fraction
+# instead keeps the radius and the pool size in step however either changes: at 150 screened
+# chemicals this gives ~0.021.
+#
+# Do NOT set ORC_BO_RADIUS_NORM here -- it pins radius_mode to "fixed" and reinstates the bug.
+export ORC_BO_RADIUS_COVERAGE=0.2
 
 N_INIT=${N_INIT:-20}            # one-stage's initial simulations; also the leading slice of the
                                 # shared LHS pool, so its chemicals nest inside two-stage's 150.
@@ -104,6 +111,16 @@ case $ARM in
   3) STAGE=twostage; MODE=mixture ;;
   *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS" >&2; exit 2 ;;
 esac
+
+# Resume guard: a seed is complete iff its summary carries the end-of-run marker. Skipping
+# completed seeds makes the array cheap to resubmit after a walltime kill -- only unfinished
+# tasks do work (crashed partials are overwritten cleanly; RunWriter opens "w"). The first
+# joint campaign lost 18 two-stage seeds to a 12 h ceiling and had no way to top them up.
+DONE_MARKER="$OUTDIR/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
+if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
+  echo "[$(date -Is)] task $IDX -> $STAGE/$MODE seed $SEED already complete; skipping"
+  exit 0
+fi
 
 echo "[$(date -Is)] task $IDX -> $STAGE/$MODE seed $SEED  (host $(hostname))"
 
