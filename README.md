@@ -18,22 +18,25 @@ are supported, and continuous proposals are snapped to concrete pure species or 
 
 ---
 
-## Two Architectures (`ORC_BO_ARCHITECTURE`)
+## Three Experimental Tiers (`ORC_BO_TIER`)
 
-Both architectures live in the single root `orc_bo/` package and are selected via
-`--architecture {nested,joint}` or `ORC_BO_ARCHITECTURE`:
+All three tiers live in the single root `orc_bo/` package and are selected via
+`--tier {joint,nested,nested_polish}` or `ORC_BO_TIER` (which sets `BOConfig.architecture`
+and `BOConfig.grid_polish` together):
 
-| | `nested` *(default)* | `joint` |
-|---|---|---|
-| outer search space | chemicals only (`[0,1]^feat_dim`) | chemicals **+** operating point `u` (`[0,1]^(feat_dim+op_dim)`) |
-| process variables | solved per chemical by inner SCBO (TuRBO) + grid polish | outer search dimensions, re-optimized after chemical resolves |
-| simulations / eval (ORC) | ~386 | **1** |
-| recorded `eta` | chemical's *optimized* objective | objective **at the sampled operating point** |
-| typical HPC budget | 100 evals (5,000 units) | 400 evals (20,000 units) |
+| | `joint` | `nested` | `nested_polish` *(ORC default)* |
+|---|---|---|---|
+| `architecture` / `grid_polish` | `joint` / `False` | `nested` / `False` | `nested` / `True` |
+| outer search space | chemicals **+** operating point `u` (`[0,1]^(feat_dim+op_dim)`) | chemicals only (`[0,1]^feat_dim`) | chemicals only (`[0,1]^feat_dim`) |
+| process variables | outer search dimensions, re-optimized after chemical resolves | raw inner SCBO (TuRBO) per chemical | inner SCBO + black-box numerical grid polish (2-D ORC, 3-D membrane) |
+| simulations / eval | **1** | ~35–70 (inner SCBO) | inner SCBO + coarse-to-fine grid |
+| recorded `eta` | objective **at the sampled operating point** | chemical's SCBO-optimized objective | chemical's polished objective |
+| typical HPC budget | 400 evals (20,000 units) | 100 evals (5,000 units) | 100 evals (5,000 units) |
 
-⚠ **Efficiencies are not comparable across `nested` and `joint`**, or across pre-2026-09-18
-recuperated runs vs. current non-recuperated runs. Every `summary.txt` header records the
-architecture and full resolved configuration.
+⚠ **Efficiencies are not comparable across `joint` and `nested` / `nested_polish`**, or across
+pre-2026-09-18 recuperated runs vs. current non-recuperated runs. Every `summary.txt` header
+records the tier (`joint`, `nested`, or `nested_polish`) and full resolved configuration.
+Legacy `--architecture {nested,joint}` / `ORC_BO_ARCHITECTURE` overrides remain supported.
 
 ---
 
@@ -94,20 +97,20 @@ Select the backend with `--backend {HEOS,REFPROP}` or `ORC_BO_BACKEND`.
 Run commands from the repository root. The seed is read from `PYTHONHASHSEED`.
 
 ```bash
-# One-stage, pure ORC fluids (nested default, HEOS)
+# One-stage, pure ORC fluids (nested_polish, HEOS)
 PYTHONHASHSEED=0 python -m orc_bo.cli onestage \
-    --mode pure --backend HEOS --architecture nested \
+    --mode pure --backend HEOS --tier nested_polish \
     --n-init 3 --scbo-budget 10 --outdir runs/pure_onestage
 
-# Two-stage, binary ORC mixtures (joint architecture, REFPROP)
+# Two-stage, binary ORC mixtures (joint tier, REFPROP)
 PYTHONHASHSEED=0 python -m orc_bo.cli twostage \
-    --mode mixture --backend REFPROP --architecture joint \
+    --mode mixture --backend REFPROP --tier joint \
     --n-init 5 --scbo-budget 20 --outdir runs/mixture_joint
 
-# Multi-seed benchmark + aggregation
+# Multi-seed benchmark + aggregation (tiers: joint, nested, nested_polish)
 python -m benchmarks.run_benchmark \
     --stages onestage,twostage --modes pure,mixture \
-    --backend REFPROP --architecture nested \
+    --backend REFPROP --tier nested \
     --seeds 20 --n-init 20 --workers 4 --outdir bench/my_run
 python -m benchmarks.aggregate_results bench/my_run --latex
 ```
@@ -117,19 +120,19 @@ Each seed writes `scbo_results.csv`, `sequence.csv`, and `summary.txt` under
 
 ### Configuration via TOML & Environment Variables
 
-Pass `--config path/to/config.toml` or set `ORC_BO_*` env vars (`ORC_BO_ARCHITECTURE`,
-`ORC_BO_SYSTEM`, `ORC_BO_BACKEND`, `ORC_BO_CHEM_REPR`, `ORC_BO_COST_BUDGET`,
-`ORC_BO_PROCESS_COST`, `ORC_BO_LAB_COST`, `ORC_BO_N_SCREEN_INIT`, `ORC_BO_N_SIM_INIT`,
-`ORC_BO_RADIUS_NORM`, `ORC_BO_RADIUS_MODE`, `ORC_BO_RADIUS_COVERAGE`, `ORC_BO_INIT_SELECTION`,
-`ORC_BO_DATA_CSV`, `ORC_BO_GRID_POLISH`, `ORC_BO_RECUPERATOR`). Always load configuration via
-`orc_bo.config.load_config()`.
+Pass `--config path/to/config.toml` or set `ORC_BO_*` env vars (`ORC_BO_TIER`,
+`ORC_BO_ARCHITECTURE`, `ORC_BO_SYSTEM`, `ORC_BO_BACKEND`, `ORC_BO_CHEM_REPR`,
+`ORC_BO_COST_BUDGET`, `ORC_BO_PROCESS_COST`, `ORC_BO_LAB_COST`, `ORC_BO_N_SCREEN_INIT`,
+`ORC_BO_N_SIM_INIT`, `ORC_BO_RADIUS_NORM`, `ORC_BO_RADIUS_MODE`, `ORC_BO_RADIUS_COVERAGE`,
+`ORC_BO_INIT_SELECTION`, `ORC_BO_DATA_CSV`, `ORC_BO_GRID_POLISH`, `ORC_BO_RECUPERATOR`).
+Always load configuration via `orc_bo.config.load_config()`.
 
 ---
 
 ## Testing & Validation
 
 ```bash
-python -m pytest -q                  # 121 tests (nested + joint, ORC + membrane, REFPROP auto-skips if absent)
+python -m pytest -q                  # 126 tests (joint + nested + nested_polish, ORC + membrane, REFPROP auto-skips if absent)
 python scripts/validate_chys.py      # Check (A): cycle fidelity vs Chys et al. (2012) Table 4
 ```
 

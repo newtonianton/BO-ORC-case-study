@@ -13,6 +13,7 @@ except ModuleNotFoundError:
 
 ThermoBackend = Literal["REFPROP", "HEOS"]
 Architecture = Literal["nested", "joint"]
+Tier = Literal["joint", "nested", "nested_polish"]
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent
 
@@ -175,6 +176,18 @@ def _apply_table(obj: Any, table: Optional[Dict[str, Any]]) -> Any:
     return replace(obj, **known)
 
 
+def apply_tier(config: AppConfig, tier: str) -> AppConfig:
+    if tier == "joint":
+        return replace(config, bo=replace(config.bo, architecture="joint", grid_polish=False))
+    if tier == "nested":
+        return replace(config, bo=replace(config.bo, architecture="nested", grid_polish=False))
+    if tier == "nested_polish":
+        return replace(config, bo=replace(config.bo, architecture="nested", grid_polish=True))
+    raise ValueError(
+        f"Unknown tier {tier!r}; expected 'joint', 'nested', or 'nested_polish'"
+    )
+
+
 def load_config(path: Optional[Path] = None) -> AppConfig:
     config = AppConfig()
 
@@ -191,6 +204,10 @@ def load_config(path: Optional[Path] = None) -> AppConfig:
             membrane=_apply_table(config.membrane, data.get("membrane")),
             system=data.get("system", config.system),
         )
+
+    tier = os.environ.get("ORC_BO_TIER")
+    if tier:
+        config = apply_tier(config, tier)
 
     architecture = os.environ.get("ORC_BO_ARCHITECTURE")
     if architecture:

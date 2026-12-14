@@ -9,7 +9,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch
 
-from .config import AppConfig, load_config
+from .config import AppConfig, apply_tier, load_config
 from .logging_setup import configure_logging, configure_warnings
 from .seeding import base_seed
 
@@ -23,6 +23,8 @@ def _seed_everything() -> None:
 
 def _build_config(args: argparse.Namespace) -> AppConfig:
     config = load_config(Path(args.config) if args.config else None)
+    if args.tier:
+        config = apply_tier(config, args.tier)
     if args.backend:
         config = replace(config, thermo=replace(config.thermo, backend=args.backend))
     if args.architecture:
@@ -37,6 +39,7 @@ def _add_common(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--scbo-budget", type=int, default=4, help="BO-loop iterations")
     sub.add_argument("--outdir", type=Path, default=Path("runs/onestage"))
     sub.add_argument("--backend", choices=["REFPROP", "HEOS"], default=None)
+    sub.add_argument("--tier", choices=["joint", "nested", "nested_polish"], default=None)
     sub.add_argument("--architecture", choices=["nested", "joint"], default=None)
     sub.add_argument("--config", type=str, default=None, help="Path to a TOML config file")
     sub.add_argument("--log-level", default="INFO")

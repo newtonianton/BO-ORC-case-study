@@ -45,6 +45,7 @@ class Job:
     csv: Optional[str]
     backend: Optional[str]
     architecture: Optional[str]
+    tier: Optional[str]
     config_dir: Path
 
     def command(self) -> List[str]:
@@ -60,6 +61,8 @@ class Job:
             cmd += ["--csv", self.csv]
         if self.backend:
             cmd += ["--backend", self.backend]
+        if self.tier:
+            cmd += ["--tier", self.tier]
         if self.architecture:
             cmd += ["--architecture", self.architecture]
         return cmd
@@ -89,7 +92,7 @@ def build_jobs(args: argparse.Namespace) -> List[Job]:
         for seed in seeds:
             jobs.append(
                 Job(stage, mode, seed, n_init, budget, args.csv, args.backend,
-                    args.architecture, config_dir)
+                    args.architecture, args.tier, config_dir)
             )
     return jobs
 
@@ -112,6 +115,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         default=None, help="Sweep over these scbo-budget values")
     parser.add_argument("--csv", default=None, help="Dataset CSV (default: packaged)")
     parser.add_argument("--backend", choices=["REFPROP", "HEOS"], default=None)
+    parser.add_argument("--tier", choices=["joint", "nested", "nested_polish"], default=None)
     parser.add_argument("--architecture", choices=["nested", "joint"], default=None)
     parser.add_argument("--outdir", default="bench")
     parser.add_argument("--workers", type=int, default=4)

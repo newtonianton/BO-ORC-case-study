@@ -202,11 +202,17 @@ def format_run_header(
             "objective AT the sampled operating point, NOT a per-chemical optimum, so it is not "
             "comparable with a nested run."
         )
+    elif config.bo.grid_polish:
+        arch_line = (
+            "# architecture: nested_polish -- outer BO over chemistry, inner SCBO + numerical "
+            "grid polish over process variables. eta is that chemical's polished objective, so it "
+            "is not comparable with a joint run."
+        )
     else:
         arch_line = (
-            "# architecture: nested -- outer BO over chemistry, inner SCBO over the process "
-            "variables. eta is that chemical's optimised objective, so it is not comparable with "
-            "a joint run."
+            "# architecture: nested -- outer BO over chemistry, raw inner SCBO (grid_polish=False) "
+            "over process variables. eta is that chemical's SCBO-optimised objective, so it is not "
+            "comparable with a joint run."
         )
     lines = [
         "# ORC-BO run parameters (these must match across seeds before pooling results)",

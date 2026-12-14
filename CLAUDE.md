@@ -16,25 +16,27 @@ from reading the code alone.
 
 ---
 
-## 1. Two Architectures in One Package (`ORC_BO_ARCHITECTURE`)
+## 1. Three Experimental Tiers in One Package (`ORC_BO_TIER`)
 
-Both architectures live in the unified root `orc_bo/` package and are selected via
-`BOConfig.architecture` (`ORC_BO_ARCHITECTURE=nested|joint`, or `--architecture {nested,joint}`,
-default `"nested"`):
+All three tiers live in the unified root `orc_bo/` package and are selected via
+`ORC_BO_TIER=joint|nested|nested_polish` or `--tier {joint,nested,nested_polish}` (which sets
+`BOConfig.architecture` and `BOConfig.grid_polish` via `apply_tier`; legacy
+`ORC_BO_ARCHITECTURE=nested|joint` overrides remain supported):
 
-| | `nested` (default) | `joint` |
-|---|---|---|
-| outer search | chemicals only, `[0,1]^feat_dim` | chemicals **+** operating point `u`, `[0,1]^(feat_dim+op_dim)` |
-| process variables | inner SCBO + grid polish per chemical | outer search dimensions, re-optimized after chemical resolves |
-| simulations / eval | ~386 (ORC) | **1** |
-| recorded `eta` | chemical's *optimized* objective | objective **at the sampled operating point** |
-| evaluated chemicals | excluded from re-selection | **revisitable** at new operating points (only unrealizable retired) |
-| GPR2 training set | valid evaluations only | **all evaluations (failures included)** — never revert |
-| typical HPC budget | 100 evals (5,000 units) | 400 evals (20,000 units) |
+| | `joint` | `nested` | `nested_polish` |
+|---|---|---|---|
+| `architecture` / `grid_polish` | `joint` / `False` | `nested` / `False` | `nested` / `True` |
+| outer search | chemicals **+** operating point `u`, `[0,1]^(feat_dim+op_dim)` | chemicals only, `[0,1]^feat_dim` | chemicals only, `[0,1]^feat_dim` |
+| process variables | outer search dimensions, re-optimized after chemical resolves | raw inner SCBO per chemical | inner SCBO + black-box numerical grid polish (2-D ORC, 3-D membrane) |
+| simulations / eval | **1** | inner SCBO only | inner SCBO + coarse-to-fine grid |
+| recorded `eta` | objective **at the sampled operating point** | chemical's SCBO-optimized objective | chemical's polished objective |
+| evaluated chemicals | **revisitable** at new operating points (only unrealizable retired) | excluded from re-selection | excluded from re-selection |
+| GPR2 training set | **all evaluations (failures included)** — never revert | valid evaluations only | valid evaluations only |
+| typical HPC budget | 400 evals (20,000 units) | 100 evals (5,000 units) | 100 evals (5,000 units) |
 
-⚠ **Never compare or pool $\eta$ across `nested` and `joint`**, or across recuperator ON (all
-pre-2026-09-18 ORC trees) vs. recuperator OFF. Every `summary.txt` header records the
-architecture and full resolved config.
+⚠ **Never compare or pool $\eta$ across `joint` and `nested`/`nested_polish`**, or across
+recuperator ON (all pre-2026-09-18 ORC trees) vs. recuperator OFF. Every `summary.txt` header
+records the tier (`joint`, `nested`, or `nested_polish`) and full resolved config.
 
 ---
 
@@ -88,16 +90,15 @@ architecture and full resolved config.
 
 ## 4. Open Items
 
-- **Membrane inner SCBO**: `membrane_v1` showed an arm-dependent inner-SCBO regret tail and
-  cross-platform variance, though exact closed-form polish is intentionally **not** wired into
-  `systems/membrane.py` so the inner optimization algorithm is assessed fairly without analytical
-  shortcuts (the `scbo.py` Sobol-init state bug fix still improves SCBO directly).
-- **Joint membrane spacing**: membrane in `joint` uses log scaling for `(A_m, delta)` and linear
-  `dp` (measured 7.6% overall / 12.5% viable feasibility vs 0.5% for all-linear), and has not
-  yet had a full HPC campaign run (`scripts/hpc/membrane.pbs -v ARCH=joint`).
-- **Joint campaign re-run**: `bench/joint_campaign` predates `eff2723` and the post-cleanup bug
-  fixes (including dynamic Step-8 `effective_radius`, `run_scbo` init-state seeding, and
-  `run_targeting` retry counting); re-run with
-  `qsub -J 1-200 -v ARCH=joint,N_SEEDS=50,OUTDIR=bench/joint_campaign_v2 scripts/hpc/campaign.pbs`.
+- **Membrane inner polish (`nested_polish`)**: `systems/membrane.py::_grid_polish_module` uses a
+  **pure black-box numerical 3-D coarse-to-fine grid polish** calling only `simulator.simulate`
+  (no closed-form analytical shortcuts, so optimization algorithms are assessed fairly, symmetric
+  with ORC's 2-D `_grid_polish`). Use `TIER=nested` to isolate raw SCBO and `TIER=nested_polish`
+  to assess SCBO + numerical grid polish.
+- **3-Tier HPC campaigns**: Run all three tiers (`TIER=joint`, `TIER=nested`, `TIER=nested_polish`)
+  across both case studies (`scripts/hpc/campaign.pbs` for ORC, `scripts/hpc/membrane.pbs` for
+  membrane) on the post-fix unified codebase. Existing `bench/joint_campaign` predates `eff2723`
+  and the post-cleanup bug fixes, and no full `membrane` `joint` or `nested_polish` HPC campaign
+  exists yet.
 - **Windows `venv/` in OneDrive**: `venv/` inside OneDrive triggers Files On-Demand reparse
   points; consider relocating the local venv outside OneDrive (e.g., `C:\venvs\orc_bo`).

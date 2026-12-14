@@ -7,8 +7,8 @@
 #   2 cull10/onestage  3 cull10/twostage
 #   4 cull20/onestage  5 cull20/twostage
 #
-# Submit (50 seeds -> 300 tasks):  qsub -J 1-300 -v N_SEEDS=50 scripts/hpc/equal_init.pbs
-# Joint variant:                   qsub -J 1-300 -v ARCH=joint,N_SEEDS=50 scripts/hpc/equal_init.pbs
+# Submit (nested_polish default):  qsub -J 1-300 -v TIER=nested_polish,N_SEEDS=50 scripts/hpc/equal_init.pbs
+# Submit (nested / joint):         qsub -J 1-300 -v TIER=joint,N_SEEDS=50 scripts/hpc/equal_init.pbs
 
 #PBS -N orcbo_eqinit
 #PBS -J 1-300
@@ -22,8 +22,14 @@ set -euo pipefail
 REPO=${REPO:-$HOME/orc_bo}
 cd "$REPO"
 
-ARCH=${ARCH:-nested}
-export ORC_BO_ARCHITECTURE="$ARCH"
+if [ -z "${TIER:-}" ]; then
+  case "${ARCH:-nested}" in
+    joint)  TIER=joint ;;
+    nested) TIER=nested_polish ;;
+    *) echo "Unknown ARCH=$ARCH; use TIER=joint|nested|nested_polish" >&2; exit 2 ;;
+  esac
+fi
+export ORC_BO_TIER="$TIER"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -34,19 +40,23 @@ module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
 source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
 python -V
 
-if [ "$ARCH" = "joint" ]; then
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
-  export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
-else
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
-  export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.05}
-fi
+case "$TIER" in
+  joint)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
+    export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
+    ;;
+  nested|nested_polish)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
+    export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.05}
+    ;;
+  *)
+    echo "Unknown TIER=$TIER; expected joint, nested, or nested_polish" >&2; exit 2 ;;
+esac
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150
 export ORC_BO_N_SIM_INIT=10
 export ORC_BO_RECUPERATOR=0
-export ORC_BO_GRID_POLISH=1
 export ORC_BO_INIT_SELECTION=nested
 
 N_INIT=${N_INIT:-10}
@@ -76,16 +86,16 @@ SUBDIR="$OUTDIR/$LIB"
 
 DONE_MARKER="$SUBDIR/${STAGE}_mixture/seed_$(printf '%03d' "$SEED")/summary.txt"
 if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
-  echo "[$(date -Is)] task $IDX -> $ARCH/$LIB/$STAGE/mixture seed $SEED already complete; skipping"
+  echo "[$(date -Is)] task $IDX -> $TIER/$LIB/$STAGE/mixture seed $SEED already complete; skipping"
   exit 0
 fi
 
-echo "[$(date -Is)] task $IDX -> $ARCH/$LIB/$STAGE/mixture seed $SEED  (host $(hostname))"
+echo "[$(date -Is)] task $IDX -> $TIER/$LIB/$STAGE/mixture seed $SEED  (host $(hostname))"
 
 python -m benchmarks.run_benchmark \
   --stages "$STAGE" --modes mixture \
   --seed-list "$SEED" --n-init "$N_INIT" \
-  --backend REFPROP --architecture "$ARCH" --workers 1 \
+  --backend REFPROP --tier "$TIER" --workers 1 \
   --outdir "$SUBDIR"
 
 echo "[$(date -Is)] task $IDX complete"

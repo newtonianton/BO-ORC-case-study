@@ -9,10 +9,11 @@
 #   arm 0: onestage pure     arm 1: onestage mixture
 #   arm 2: twostage pure     arm 3: twostage mixture
 #
-# Submit (joint default):      qsub -J 1-200 -v N_SEEDS=50,OUTDIR=bench/joint_campaign scripts/hpc/campaign.pbs
-# Submit (nested):             qsub -J 1-200 -v ARCH=nested,N_SEEDS=50,OUTDIR=bench/campaign_v2 scripts/hpc/campaign.pbs
+# Submit (joint default):      qsub -J 1-200 -v TIER=joint,N_SEEDS=50,OUTDIR=bench/orc_joint scripts/hpc/campaign.pbs
+# Submit (nested, raw SCBO):   qsub -J 1-200 -v TIER=nested,N_SEEDS=50,OUTDIR=bench/orc_nested scripts/hpc/campaign.pbs
+# Submit (nested + polish):    qsub -J 1-200 -v TIER=nested_polish,N_SEEDS=50,OUTDIR=bench/orc_nested_polish scripts/hpc/campaign.pbs
 # Smoke (2 tasks):             qsub -J 1-2 scripts/hpc/campaign.pbs
-# Cap concurrency:             qsub -J 1-200%20 -v N_SEEDS=50 scripts/hpc/campaign.pbs
+# Cap concurrency:             qsub -J 1-200%20 -v TIER=joint,N_SEEDS=50 scripts/hpc/campaign.pbs
 #
 # Resumable: a seed is complete iff its summary.txt contains "total cost spent"; the resume
 # guard below skips complete seeds so a plain resubmit tops up only unfinished tasks.
@@ -32,10 +33,15 @@ set -euo pipefail
 REPO=${REPO:-$HOME/orc_bo}
 cd "$REPO"
 
-# Architecture: nested (inner SCBO over process variables) or joint (one BO over chemicals +
-# process variables). Override with qsub -v ARCH=nested or ARCH=joint.
-ARCH=${ARCH:-joint}
-export ORC_BO_ARCHITECTURE="$ARCH"
+# Experiment tier: joint | nested | nested_polish (backward-compatible with legacy ARCH=joint|nested).
+if [ -z "${TIER:-}" ]; then
+  case "${ARCH:-joint}" in
+    joint)  TIER=joint ;;
+    nested) TIER=nested_polish ;;
+    *) echo "Unknown ARCH=$ARCH; use TIER=joint|nested|nested_polish" >&2; exit 2 ;;
+  esac
+fi
+export ORC_BO_TIER="$TIER"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -48,17 +54,22 @@ python -V
 
 # ---- campaign settings -----------------------------------------------------------------
 # Must match across every arm or the results cannot be pooled.
-# Joint defaults to 400 evals (1 sim/eval); nested defaults to 100 evals (~386 sims/eval).
-if [ "$ARCH" = "joint" ]; then
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
-  # Adaptive reach radius derived from screen pool size (~0.021 at 150 screened).
-  # Do NOT set ORC_BO_RADIUS_NORM in joint mode unless you intentionally want a fixed radius.
-  export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
-else
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
-  # 0.05 chosen from bench/radius_sweep (8 seeds) for nested's 100-eval budget.
-  export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.05}
-fi
+# Joint defaults to 400 evals (1 sim/eval); nested/nested_polish default to 100 evals.
+case "$TIER" in
+  joint)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
+    # Adaptive reach radius derived from screen pool size (~0.021 at 150 screened).
+    # Do NOT set ORC_BO_RADIUS_NORM in joint mode unless you intentionally want a fixed radius.
+    export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
+    ;;
+  nested|nested_polish)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
+    # 0.05 chosen from bench/radius_sweep (8 seeds) for nested's 100-eval budget.
+    export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.05}
+    ;;
+  *)
+    echo "Unknown TIER=$TIER; expected joint, nested, or nested_polish" >&2; exit 2 ;;
+esac
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0        # free property screening: keeps the trajectory price-independent
 export ORC_BO_N_SCREEN_INIT=150 # chemicals two-stage characterises up front
@@ -66,7 +77,6 @@ export ORC_BO_N_SIM_INIT=10     # how many of those it simulates (maximin spread
 # DEPRECATED 2026-09-18: plain subcritical cycle (recuperator OFF). Set to 1 only to reproduce
 # pre-2026-09-18 bench trees.
 export ORC_BO_RECUPERATOR=0
-export ORC_BO_GRID_POLISH=1
 
 N_INIT=${N_INIT:-20}
 OUTDIR=${OUTDIR:-bench/hpc_campaign}
@@ -87,16 +97,16 @@ esac
 
 DONE_MARKER="$OUTDIR/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
 if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
-  echo "[$(date -Is)] task $IDX -> $ARCH/$STAGE/$MODE seed $SEED already complete; skipping"
+  echo "[$(date -Is)] task $IDX -> $TIER/$STAGE/$MODE seed $SEED already complete; skipping"
   exit 0
 fi
 
-echo "[$(date -Is)] task $IDX -> $ARCH/$STAGE/$MODE seed $SEED  (host $(hostname))"
+echo "[$(date -Is)] task $IDX -> $TIER/$STAGE/$MODE seed $SEED  (host $(hostname))"
 
 python -m benchmarks.run_benchmark \
   --stages "$STAGE" --modes "$MODE" \
   --seed-list "$SEED" --n-init "$N_INIT" \
-  --backend REFPROP --architecture "$ARCH" --workers 1 \
+  --backend REFPROP --tier "$TIER" --workers 1 \
   --outdir "$OUTDIR"
 
 echo "[$(date -Is)] task $IDX complete"

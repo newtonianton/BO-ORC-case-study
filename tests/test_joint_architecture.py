@@ -13,9 +13,10 @@ import math
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 import torch
 
-from orc_bo.config import AppConfig, load_config
+from orc_bo.config import AppConfig, apply_tier, load_config
 from orc_bo.pipelines import common as common_mod
 from orc_bo.pipelines import onestage as onestage_mod
 from orc_bo.pipelines import twostage as twostage_mod
@@ -527,3 +528,71 @@ def test_joint_twostage_radius_shrinks_as_pool_grows_and_n_scbo_counts_all_evals
     assert seen_radii[-1][0] > seen_radii[0][0]
     assert seen_radii[-1][1] < seen_radii[0][1]
     assert real_run_targeting is not None
+
+
+def test_apply_tier_and_env_selector(monkeypatch):
+    """The 3-tier selector maps cleanly onto (architecture, grid_polish) pairs."""
+    base = AppConfig()
+    j = apply_tier(base, "joint")
+    assert j.bo.architecture == "joint" and j.bo.grid_polish is False
+
+    n = apply_tier(base, "nested")
+    assert n.bo.architecture == "nested" and n.bo.grid_polish is False
+
+    np_cfg = apply_tier(base, "nested_polish")
+    assert np_cfg.bo.architecture == "nested" and np_cfg.bo.grid_polish is True
+
+    with pytest.raises(ValueError, match="Unknown tier"):
+        apply_tier(base, "invalid_tier")
+
+    monkeypatch.delenv("ORC_BO_ARCHITECTURE", raising=False)
+    monkeypatch.delenv("ORC_BO_GRID_POLISH", raising=False)
+    for tier, exp_arch, exp_polish in (
+        ("joint", "joint", False),
+        ("nested", "nested", False),
+        ("nested_polish", "nested", True),
+    ):
+        monkeypatch.setenv("ORC_BO_TIER", tier)
+        loaded = load_config()
+        assert loaded.bo.architecture == exp_arch
+        assert loaded.bo.grid_polish is exp_polish
+
+    # Explicit ORC_BO_GRID_POLISH overrides ORC_BO_TIER when both are present.
+    monkeypatch.setenv("ORC_BO_TIER", "nested")
+    monkeypatch.setenv("ORC_BO_GRID_POLISH", "1")
+    assert load_config().bo.grid_polish is True
+
+
+def test_format_run_header_labels_all_three_tiers():
+    """summary.txt headers must distinguish joint, nested, and nested_polish unambiguously."""
+    base = AppConfig()
+    for tier in ("joint", "nested", "nested_polish"):
+        cfg = apply_tier(base, tier)
+        header = common_mod.format_run_header(
+            cfg, stage="onestage", mode="pure", seed=0, n_init=3, scbo_budget=10,
+        )
+        assert f"# architecture: {tier} --" in header
+
+
+def test_cli_and_benchmark_runner_wire_tier_flag(monkeypatch):
+    """CLI --tier sets (architecture, grid_polish) and benchmark Job passes --tier through."""
+    import argparse
+    from orc_bo import cli as cli_mod
+    from benchmarks.run_benchmark import Job
+
+    monkeypatch.delenv("ORC_BO_TIER", raising=False)
+    monkeypatch.delenv("ORC_BO_ARCHITECTURE", raising=False)
+    monkeypatch.delenv("ORC_BO_GRID_POLISH", raising=False)
+
+    ns = argparse.Namespace(config=None, tier="nested", backend=None, architecture=None)
+    cfg = cli_mod._build_config(ns)
+    assert cfg.bo.architecture == "nested" and cfg.bo.grid_polish is False
+
+    ns_p = argparse.Namespace(config=None, tier="nested_polish", backend=None, architecture=None)
+    cfg_p = cli_mod._build_config(ns_p)
+    assert cfg_p.bo.architecture == "nested" and cfg_p.bo.grid_polish is True
+
+    job = Job("twostage", "mixture", 0, 20, 10, None, "REFPROP", None, "nested_polish", Path("out"))
+    cmd = job.command()
+    assert "--tier" in cmd and cmd[cmd.index("--tier") + 1] == "nested_polish"
+    assert "--architecture" not in cmd

@@ -4,8 +4,8 @@
 # Index map, 1..(2*N_SEEDS):  arm = (IDX-1)/N_SEEDS, seed = (IDX-1)%N_SEEDS
 #   0 onestage/pure   1 onestage/mixture
 #
-# Submit (50 seeds -> 100 tasks):  qsub -J 1-100 -v N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
-# Joint variant:                   qsub -J 1-100 -v ARCH=joint,N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
+# Submit (nested default, raw SCBO): qsub -J 1-100 -v TIER=nested,N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
+# Submit (nested_polish / joint):    qsub -J 1-100 -v TIER=nested_polish,N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
 
 #PBS -N orcbo_memb_desc
 #PBS -J 1-100
@@ -19,8 +19,14 @@ set -euo pipefail
 REPO=${REPO:-$HOME/orc_bo}
 cd "$REPO"
 
-ARCH=${ARCH:-nested}
-export ORC_BO_ARCHITECTURE="$ARCH"
+if [ -z "${TIER:-}" ]; then
+  case "${ARCH:-nested}" in
+    joint)  TIER=joint ;;
+    nested) TIER=nested ;;
+    *) echo "Unknown ARCH=$ARCH; use TIER=joint|nested|nested_polish" >&2; exit 2 ;;
+  esac
+fi
+export ORC_BO_TIER="$TIER"
 
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -32,16 +38,22 @@ python -V
 
 export ORC_BO_SYSTEM=membrane
 export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
-if [ "$ARCH" = "joint" ]; then
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
-else
-  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
-fi
+case "$TIER" in
+  joint)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
+    export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
+    ;;
+  nested|nested_polish)
+    export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
+    export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
+    ;;
+  *)
+    echo "Unknown TIER=$TIER; expected joint, nested, or nested_polish" >&2; exit 2 ;;
+esac
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150
 export ORC_BO_N_SIM_INIT=10
-export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
 export ORC_BO_CHEM_REPR=descriptor
 
 N_INIT=${N_INIT:-20}
@@ -60,16 +72,16 @@ esac
 
 DONE_MARKER="$OUTDIR/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
 if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
-  echo "[$(date -Is)] task $IDX -> $ARCH/$STAGE/$MODE seed $SEED already complete; skipping"
+  echo "[$(date -Is)] task $IDX -> $TIER/$STAGE/$MODE seed $SEED already complete; skipping"
   exit 0
 fi
 
-echo "[$(date -Is)] task $IDX -> $ARCH/membrane-descriptor/$STAGE/$MODE seed $SEED  (host $(hostname))"
+echo "[$(date -Is)] task $IDX -> $TIER/membrane-descriptor/$STAGE/$MODE seed $SEED  (host $(hostname))"
 
 python -m benchmarks.run_benchmark \
   --stages "$STAGE" --modes "$MODE" \
   --seed-list "$SEED" --n-init "$N_INIT" \
-  --backend HEOS --architecture "$ARCH" --workers 1 \
+  --backend HEOS --tier "$TIER" --workers 1 \
   --outdir "$OUTDIR"
 
 echo "[$(date -Is)] task $IDX complete"
