@@ -1,8 +1,11 @@
-# Build-time-only dependencies. NOT needed at runtime or on the HPC cluster.
+# Development, testing, and build-time-only dependencies. NOT needed on the HPC cluster.
 #
 # RDKit is used solely by scripts/compute_descriptors.py to turn the curated SMILES table
 # (orc_bo/data/fluid_smiles.csv) into the committed descriptor table
 # (orc_bo/data/fluid_descriptors.csv). The pipelines read that CSV directly, so the cluster
 # environment never installs RDKit.
 -r requirements.txt
+pytest==9.0.2
+ruff>=0.6
+black>=24.0
 rdkit>=2023.9

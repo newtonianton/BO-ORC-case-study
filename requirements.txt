@@ -1,6 +1,6 @@
-# Runtime dependencies for orc_bo, pinned to the versions validated in the project venv.
+# Runtime dependencies for orc_bo and viz/, pinned to the versions validated in the project venv.
 # Mixture thermodynamics additionally require a licensed REFPROP installation reachable
-# by CoolProp; pure-fluid HEOS calculations work without it.
+# by CoolProp; pure-fluid HEOS and analytic membrane calculations work without it.
 
 # Core scientific computing
 numpy==2.5.0
@@ -16,5 +16,5 @@ botorch==0.18.1
 # Thermodynamic properties (REFPROP backend used for mixtures when available)
 CoolProp==8.0.0
 
-# Development / testing
-pytest==9.0.2
+# Visualization (used by viz/)
+matplotlib>=3.8

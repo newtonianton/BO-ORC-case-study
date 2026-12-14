@@ -1,0 +1,75 @@
+#!/bin/bash
+# PBS array job: membrane case study, ONE-STAGE with the DESCRIPTOR representation.
+#
+# Index map, 1..(2*N_SEEDS):  arm = (IDX-1)/N_SEEDS, seed = (IDX-1)%N_SEEDS
+#   0 onestage/pure   1 onestage/mixture
+#
+# Submit (50 seeds -> 100 tasks):  qsub -J 1-100 -v N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
+# Joint variant:                   qsub -J 1-100 -v ARCH=joint,N_SEEDS=50 scripts/hpc/membrane_descriptor.pbs
+
+#PBS -N orcbo_memb_desc
+#PBS -J 1-100
+#PBS -l select=1:ncpus=1:mem=8gb
+#PBS -l walltime=06:00:00
+#PBS -j oe
+#PBS -o logs/
+
+set -euo pipefail
+
+REPO=${REPO:-$HOME/orc_bo}
+cd "$REPO"
+
+ARCH=${ARCH:-nested}
+export ORC_BO_ARCHITECTURE="$ARCH"
+
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+module load "${ORCBO_PYTHON_MODULE:-Python/3.13.5-GCCcore-14.3.0}"
+source "${ORCBO_VENV:-$HOME/orcbo-venv}/bin/activate"
+python -V
+
+export ORC_BO_SYSTEM=membrane
+export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
+if [ "$ARCH" = "joint" ]; then
+  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
+else
+  export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
+fi
+export ORC_BO_PROCESS_COST=50
+export ORC_BO_LAB_COST=0
+export ORC_BO_N_SCREEN_INIT=150
+export ORC_BO_N_SIM_INIT=10
+export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
+export ORC_BO_CHEM_REPR=descriptor
+
+N_INIT=${N_INIT:-20}
+OUTDIR=${OUTDIR:-bench/membrane_desc}
+N_SEEDS=${N_SEEDS:-50}
+
+IDX=${PBS_ARRAY_INDEX:-1}
+ARM=$(( (IDX - 1) / N_SEEDS ))
+SEED=$(( (IDX - 1) % N_SEEDS ))
+
+case $ARM in
+  0) STAGE=onestage; MODE=pure ;;
+  1) STAGE=onestage; MODE=mixture ;;
+  *) echo "PBS_ARRAY_INDEX=$IDX out of range for N_SEEDS=$N_SEEDS (max 2*N_SEEDS)" >&2; exit 2 ;;
+esac
+
+DONE_MARKER="$OUTDIR/${STAGE}_${MODE}/seed_$(printf '%03d' "$SEED")/summary.txt"
+if grep -q "total cost spent" "$DONE_MARKER" 2>/dev/null; then
+  echo "[$(date -Is)] task $IDX -> $ARCH/$STAGE/$MODE seed $SEED already complete; skipping"
+  exit 0
+fi
+
+echo "[$(date -Is)] task $IDX -> $ARCH/membrane-descriptor/$STAGE/$MODE seed $SEED  (host $(hostname))"
+
+python -m benchmarks.run_benchmark \
+  --stages "$STAGE" --modes "$MODE" \
+  --seed-list "$SEED" --n-init "$N_INIT" \
+  --backend HEOS --architecture "$ARCH" --workers 1 \
+  --outdir "$OUTDIR"
+
+echo "[$(date -Is)] task $IDX complete"

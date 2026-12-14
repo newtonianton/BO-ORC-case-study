@@ -1,15 +1,43 @@
-# Repo-root config. The runnable code lives in two sibling variants, nested/ and joint/,
-# each of which carries its own complete pyproject.toml with the [project] metadata,
-# setuptools packaging and pytest settings. Only formatting/lint config is shared, so that
-# both variants are held to one style.
-#
-#   nested/  the original architecture: outer BO over chemistry, with a nested inner SCBO
-#            over the process variables (p_evap, p_cond) per candidate.
-#   joint/   the joint architecture: one BO over (chemicals, process variables); no inner loop.
-#
-# Run either by changing into it, e.g.
-#   cd nested && ../venv/Scripts/python.exe -m pytest
-#   cd joint  && ../venv/Scripts/python.exe -m benchmarks.run_benchmark ... --outdir ../bench/<name>
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orc_bo"
+version = "0.1.0"
+description = "Constrained Bayesian optimization for ORC working-fluid and membrane material/process design"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "scikit-learn",
+    "torch",
+    "gpytorch",
+    "botorch",
+    "CoolProp",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "black"]
+descriptors = ["rdkit>=2023.9"]
+
+[project.scripts]
+orc-bo = "orc_bo.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["orc_bo*"]
+
+[tool.setuptools.package-data]
+orc_bo = ["data/*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "refprop: test requires the REFPROP backend (auto-skipped when unavailable)",
+]
 
 [tool.ruff]
 line-length = 100
