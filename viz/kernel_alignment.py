@@ -115,7 +115,7 @@ def build_orc():
                               {"mixture", "comp1", "comp2", "x1", "Tc_K", "Pc_Pa", "eta"}))
     d = pd.concat(fr)
     d["eta"] = pd.to_numeric(d["eta"], errors="coerce")
-    d = d[(d.eta > 0) & (d.eta < 0.135)].groupby("mixture").agg(
+    d = d[(d.eta > 0) & (d.eta < style.ORC_ETA_CEIL)].groupby("mixture").agg(
         comp1=("comp1", "first"), comp2=("comp2", "first"), x1=("x1", "first"),
         Tc=("Tc_K", "first"), Pc=("Pc_Pa", "first"), eta=("eta", "max")).reset_index()
     d = d.sample(min(N_SUB, len(d)), random_state=0)

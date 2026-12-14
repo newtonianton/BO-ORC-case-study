@@ -27,9 +27,7 @@ from matplotlib.colors import LinearSegmentedColormap
 
 # Make the ``orc_bo`` and ``benchmarks`` packages importable however this script is
 # launched, so figures reuse the exact best-eta / bootstrap-CI methodology behind the LaTeX
-# table. Those packages live inside a variant tree (nested/ or joint/, chosen by
-# ORC_BO_VARIANT), so the path setup is delegated to _variant; REPO_ROOT remains the repo
-# root because bench/ and viz/figures/ are shared across variants.
+# table. Path setup is centralized in _variant.
 _VIZ_DIR = Path(__file__).resolve().parent
 if str(_VIZ_DIR) not in sys.path:
     sys.path.insert(0, str(_VIZ_DIR))
@@ -37,10 +35,13 @@ from _variant import DATA_DIR, REPO_ROOT, VARIANT, VARIANT_ROOT  # noqa: E402,F4
 
 # Default locations. DATA_ROOT can be overridden with the ORC_BO_BENCH environment variable
 # so a renamed results tree does not need a code edit.
-DATA_ROOT = Path(os.environ.get("ORC_BO_BENCH", REPO_ROOT / "bench" / "full3"))
+DATA_ROOT = Path(os.environ.get("ORC_BO_BENCH", REPO_ROOT / "bench" / "campaign_v2"))
+# Artifact ceiling for historical pre-local-Carnot recuperated ORC bench trees (legit optimum
+# ~13.3%; corrupt butene+HeavyWater REFPROP rows sit at 23.8-26.5%). Override via ORC_BO_ETA_CEIL
+# if plotting a different cycle configuration or non-ORC system.
+ORC_ETA_CEIL = float(os.environ.get("ORC_BO_ETA_CEIL", "0.135"))
 # Figures for each results tree land in their own subfolder (viz/figures/<tree-name>/), so
-# renders from different experiments (full3, cost01, cost005, ...) coexist for side-by-side
-# comparison instead of overwriting each other.
+# renders from different experiments coexist for side-by-side comparison.
 FIG_DIR = Path(__file__).resolve().parent / "figures" / DATA_ROOT.name
 
 # ---- Palette (validated reference instance) -------------------------------------------

@@ -46,7 +46,7 @@ KEY = {"one-stage": "onestage", "two-stage": "twostage"}
 SYSTEMS = {
     "ORC (campaign_v2, mixture)": dict(
         tree=REPO / "bench" / "campaign_v2", mode="mixture", scale=100.0,
-        valid=lambda e: (e > 0) & (e < 0.135), ylabel="best-so-far efficiency  η (%)",
+        valid=lambda e: (e > 0) & (e < style.ORC_ETA_CEIL), ylabel="best-so-far efficiency  η (%)",
         ylim=(10.4, 12.1)),
     "membrane (membrane_v1, mixture)": dict(
         tree=REPO / "bench" / "membrane_v1", mode="mixture", scale=1.0,

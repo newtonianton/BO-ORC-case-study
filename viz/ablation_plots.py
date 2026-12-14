@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import style  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-ETA_CEIL = 0.135        # legit optimum ~13.3%; anything above is a spurious property evaluation
+ETA_CEIL = style.ORC_ETA_CEIL
 MODES = ["pure", "mixture"]
 STAGES = ["one-stage", "two-stage"]
 STAGE_KEY = {"one-stage": "onestage", "two-stage": "twostage"}

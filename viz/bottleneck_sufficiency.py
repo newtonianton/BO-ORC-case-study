@@ -49,7 +49,7 @@ def orc_data():
         fr.append(pd.read_csv(f, usecols=lambda c: c in {"mixture", "Tc_K", "Pc_Pa", "eta"}))
     d = pd.concat(fr)
     d["eta"] = pd.to_numeric(d["eta"], errors="coerce")
-    d = d[(d.eta > 0) & (d.eta < 0.135)].groupby("mixture").agg(
+    d = d[(d.eta > 0) & (d.eta < style.ORC_ETA_CEIL)].groupby("mixture").agg(
         Tc=("Tc_K", "first"), Pc=("Pc_Pa", "first"), eta=("eta", "max")).reset_index()
     return d[["Tc", "Pc"]].to_numpy(float), d["eta"].to_numpy(float) * 100
 
