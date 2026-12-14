@@ -1,3 +1,0 @@
-config,n_seeds,mean_best_eta,std_best_eta,ci_low,ci_high,max_best_eta
-twostage_mixture,20,0.112502,0.005093,0.110220,0.114593,0.119600
-twostage_pure,20,0.110027,0.000158,0.109954,0.110089,0.110190
