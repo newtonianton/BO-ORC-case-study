@@ -3,9 +3,25 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Virtual environment
+# Virtual environments
 venv/
 .venv/
 
-# Test cache
+# Packaging / build outputs
+*.egg-info/
+dist/
+build/
+
+# Test and linter caches
 .pytest_cache/
+.ruff_cache/
+
+# HPC transfer archives and scheduler logs
+*.tar.gz
+logs/
+
+# Local agent / tool state
+.claude/
+
+# Local scratch smoke runs
+bench/*smoke*/
