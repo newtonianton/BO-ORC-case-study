@@ -139,6 +139,10 @@ def _run_onestage_nested(
         order = 0
         for cand in initial_design(mode, fluids, feat, config, seed, n_init,
                                    evaluated_mixtures, realize=system.realize):
+            if not affords_simulation(writer, config):
+                logger.info("[%s] resource exhausted before the initial design was finished "
+                            "(%.1f spent)", PHASE_INIT, writer.cost)
+                break
             order += 1
             evaluate_and_record(writer, PHASE_INIT, order, cand)
 
@@ -183,7 +187,7 @@ def _run_onestage_nested(
                 break
             iteration += 1
             order += 1
-            evaluate_and_record(writer, PHASE_OPT, iteration, cand)
+            evaluate_and_record(writer, PHASE_OPT, order, cand)
             x_train = torch.cat([x_train, cand.x_feat.unsqueeze(0)], dim=0)
             y_train = torch.cat([y_train, torch.tensor([[y_train_vals[-1]]], **TKWARGS)], dim=0)
 
@@ -248,6 +252,7 @@ def _run_onestage_joint(
 
     def evaluate_and_record(writer: RunWriter, phase: str, order: int, cand: Candidate,
                             u: torch.Tensor) -> None:
+        evaluated_mixtures.add(mixture_key_canonical(cand.j1, cand.j2, cand.x1))
         eta, op_point = system.evaluate(cand, u, simulator, config.bo)
         logger.info("[%s %d] %s at %s: eta=%.5f", phase, order, cand.name,
                     tuple(round(float(v), 4) for v in op_point), eta)
@@ -264,17 +269,27 @@ def _run_onestage_joint(
                    prop_cols=system.prop_cols, op_cols=system.op_cols) as writer:
         order = 0
         u_init = initial_operating_points(op_dim, 2 * n_init)
+        init_seen: Set[MixtureKey] = set()
         design = initial_design(mode, fluids, feat, config, seed, n_init,
-                                evaluated_mixtures, realize=system.realize)
+                                init_seen, realize=system.realize)
+        realized_init = {mixture_key_canonical(c.j1, c.j2, c.x1) for c in design}
+        unrealizable.update(init_seen - realized_init)
         for i, cand in enumerate(design):
+            if not affords_simulation(writer, config):
+                logger.info("[%s] resource exhausted before the initial design was finished "
+                            "(%.1f spent)", PHASE_INIT, writer.cost)
+                break
             order += 1
             evaluate_and_record(writer, PHASE_INIT, order, cand, u_init[i])
 
         if design and not any(system.is_valid(e) for e in y_train_vals):
             logger.info("[%s] no feasible evaluation in the first %d; drawing on a reserve "
                         "rather than entering the loop with no signal", PHASE_INIT, len(design))
-            extended = initial_design(mode, fluids, feat, config, seed, 2 * n_init, set(),
+            reserve_seen: Set[MixtureKey] = set()
+            extended = initial_design(mode, fluids, feat, config, seed, 2 * n_init, reserve_seen,
                                       realize=system.realize)
+            realized_ext = {mixture_key_canonical(c.j1, c.j2, c.x1) for c in extended}
+            unrealizable.update(reserve_seen - realized_ext)
             for i in range(len(design), len(extended)):
                 if any(system.is_valid(e) for e in y_train_vals):
                     break
@@ -323,7 +338,6 @@ def _run_onestage_joint(
             j1, j2, x1 = _select(mode, x_next[:feat_dim], feat, unrealizable, threshold,
                                  min_frac, config)
             key = mixture_key_canonical(j1, j2, x1)
-            evaluated_mixtures.add(key)
             cand = system.realize(mode, j1, j2, x1, fluids, feat, config)
             if cand is None:
                 unrealizable.add(key)
@@ -337,7 +351,7 @@ def _run_onestage_joint(
                                         x_next[feat_dim:].clamp(0.0, 1.0))
             iteration += 1
             order += 1
-            evaluate_and_record(writer, PHASE_OPT, iteration, cand, u)
+            evaluate_and_record(writer, PHASE_OPT, order, cand, u)
             x_train = torch.cat([x_train, x_train_rows[-1].unsqueeze(0)], dim=0)
             y_train = torch.cat([y_train, torch.tensor([[y_train_vals[-1]]], **TKWARGS)], dim=0)
 

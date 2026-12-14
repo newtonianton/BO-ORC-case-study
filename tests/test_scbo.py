@@ -86,3 +86,60 @@ def test_optimize_operating_conditions_smoke(simulator, log_pressure_scale, phys
     assert math.isfinite(eta)
     if eta > 0:
         assert ptr_bar <= p_cond_bar < p_evap_bar <= pcrit_bar
+
+
+def test_run_scbo_preserves_feasible_initial_sobol_point():
+    """If the initial Sobol batch finds a feasible point and every subsequent TS batch is
+    infeasible, ScboState must retain the initial feasible point rather than discarding it."""
+    from dataclasses import replace
+
+    import torch
+
+    from orc_bo.scbo import run_scbo
+
+    bo = replace(AppConfig().bo, scbo_n_init=4, batch_size=2, n_candidates=64,
+                 tr_length_init=0.1, tr_length_min=0.06)
+    calls = {"n": 0}
+
+    def observe(xs):
+        calls["n"] += 1
+        n = xs.shape[0]
+        if calls["n"] == 1:
+            y = torch.tensor([[0.05], [0.11], [0.06], [0.04]], dtype=torch.double)
+            c = torch.tensor([[1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [1.0, 1.0]],
+                             dtype=torch.double)
+            return y, c
+        y = torch.full((n, 1), -0.05, dtype=torch.double)
+        c = torch.full((n, 2), 5.0, dtype=torch.double)
+        return y, c
+
+    _, _, _, state = run_scbo(2, observe, bo, seed_offset=0, n_constraints=2)
+    assert (state.best_constraint_values <= 0).all()
+    assert math.isclose(state.best_value, 0.11, rel_tol=1e-9)
+
+
+def test_optimize_operating_conditions_handles_tied_best_eta(simulator, monkeypatch):
+    """Tied best_value rows in y must not crash optimize_operating_conditions with a multi-element
+    tensor .item() error."""
+    from dataclasses import replace
+
+    import torch
+
+    from orc_bo import scbo as scbo_mod
+    from orc_bo.scbo import ScboState
+
+    def fake_run_scbo(dim, observe, bo, seed_offset=0, n_constraints=3):
+        x = torch.tensor([[0.5, 0.2], [0.6, 0.2], [0.7, 0.1]], dtype=torch.double)
+        y = torch.tensor([[0.10], [0.10], [0.10]], dtype=torch.double)
+        c = torch.tensor([[-1.0, -1.0, -1.0], [-1.0, -1.0, -1.0], [5.0, 5.0, 5.0]],
+                         dtype=torch.double)
+        st = ScboState(dim=dim, batch_size=bo.batch_size, n_constraints=n_constraints,
+                       best_value=0.10,
+                       best_constraint_values=torch.tensor([-1.0, -1.0, -1.0], dtype=torch.double))
+        return x, y, c, st
+
+    monkeypatch.setattr(scbo_mod, "run_scbo", fake_run_scbo)
+    bo = replace(AppConfig().bo, grid_polish=False, physical_bounds=False)
+    eta, pe, pc = optimize_operating_conditions("R245fa", 3.6e6, 1.0e4, simulator, bo)
+    assert math.isclose(eta, 0.10, rel_tol=1e-9)
+    assert pe > 0 and pc > 0

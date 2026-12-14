@@ -49,7 +49,8 @@ def exact_optimum(ffv: float, d: float, mem: MembraneConfig) -> float | None:
              if A * dp <= u + 1e-12]
     lo, hi = max(mem.area_lo, u / dp_hi), min(mem.area_hi, u / dp_lo)
     if lo <= hi:
-        cands += [f(A, u / A) for A in {lo, hi, min(max(10 * math.sqrt(u), lo), hi)}]
+        a_opt = math.sqrt((mem.pressure_cost / mem.area_cost) * u)
+        cands += [f(A, u / A) for A in {lo, hi, min(max(a_opt, lo), hi)}]
     return max(cands) if cands else None
 
 

@@ -21,7 +21,7 @@ logger = get_logger(__name__)
 
 OP_DIM = 2
 
-_BOX_CACHE: Dict[Tuple[str, str], Optional[torch.Tensor]] = {}
+_BOX_CACHE: Dict[Tuple, Optional[torch.Tensor]] = {}
 _BOX_NOTES: Dict[str, int] = {
     "boxes": 0, "unusable": 0, "degenerate": 0,
     "p_evap_lo": 0, "p_evap_hi": 0, "p_cond_lo": 0, "p_cond_hi": 0,
@@ -70,7 +70,12 @@ def _note_fallbacks(lo_e: float, hi_e: float, lo_c: float, hi_c: float,
 
 
 def _op_bounds(cand, simulator: ORCSimulator, bo: BOConfig) -> Optional[torch.Tensor]:
-    key = (simulator.backend, cand.wf)
+    o = simulator.orc
+    key = (
+        simulator.backend, cand.wf,
+        o.t_in_source_c, o.t_in_sink_c, o.pinch_evap_k, o.pinch_cond_k,
+        bo.bounds_temp_buffer_k,
+    )
     if key in _BOX_CACHE:
         return _BOX_CACHE[key]
 
@@ -175,6 +180,10 @@ def orc_system(architecture: str = "nested") -> System:
             notes.append(simulator.recuperator_report())
         return notes
 
+    def _make_simulator(config: AppConfig) -> ORCSimulator:
+        reset_box_cache()
+        return ORCSimulator(orc=config.orc, backend=config.thermo.backend)
+
     return System(
         name="orc",
         prop_names=("Tc", "Pc"),
@@ -185,8 +194,7 @@ def orc_system(architecture: str = "nested") -> System:
         feature_matrix=feature_matrix,
         realize=realize_candidate,
         measure=_measure,
-        make_simulator=lambda config: ORCSimulator(
-            orc=config.orc, backend=config.thermo.backend),
+        make_simulator=_make_simulator,
         inner_optimize=lambda cand, simulator, bo: optimize_operating_conditions_robust(
             cand.wf, cand.pc, cand.ptriple, simulator, bo),
         op_bounds=_op_bounds,

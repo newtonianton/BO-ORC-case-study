@@ -100,6 +100,13 @@ def test_is_composition_novel_same_edge_threshold():
     assert not geometry.is_composition_novel(1, 0, 0.30, evaluated, 0.01)
 
 
+def test_is_composition_novel_handles_float_rounding():
+    """Adjacent 1%-grid compositions must not be falsely rejected by IEEE-754 rounding
+    (e.g. abs(0.29 - 0.28) == 0.009999999999999953 < 0.01)."""
+    assert geometry.is_composition_novel(0, 1, 0.29, {(0, 1, 0.28)}, 0.01)
+    assert geometry.is_composition_novel(0, 1, 0.15, {(0, 1, 0.14)}, 0.01)
+
+
 def test_canonical_keys_are_order_independent():
     assert geometry.mixture_key_canonical(0, 1, 0.7) == (0, 1, 0.7)
     assert geometry.mixture_key_canonical(1, 0, 0.3) == (0, 1, 0.7)

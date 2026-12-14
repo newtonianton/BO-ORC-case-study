@@ -184,19 +184,21 @@ def test_refining_the_operating_point_beats_carrying_the_proposal_forward():
     system, simulator, cand = _hexane(cfg)
 
     # A surrogate over (properties, operating point) with a known optimum at u = (0.6, 0.3).
+    # Values must be valid ORC efficiencies (> 0) so EI is actually evaluated.
     y_norm = torch.tensor([0.4, 0.55], dtype=torch.double)
     u_train = torch.rand(48, 2, dtype=torch.double)
     optimum = torch.tensor([0.6, 0.3], dtype=torch.double)
-    y_train = (-((u_train - optimum) ** 2).sum(dim=1)).reshape(-1, 1)
+    y_train = (0.12 - 0.1 * ((u_train - optimum) ** 2).sum(dim=1)).reshape(-1, 1)
     x_train = torch.cat([y_norm.expand(48, -1), u_train], dim=1)
     gpr2 = fit_target_gp(x_train, y_train)
 
     bad_fallback = torch.tensor([0.05, 0.95], dtype=torch.double)
-    refined = _refine_operating_point(None, None, gpr2, float(y_train.max()) - 0.05,
+    refined = _refine_operating_point(None, None, gpr2, float(y_train.max()) - 0.005,
                                       y_norm, 2, system, bad_fallback)
 
     assert refined.shape == (2,)
     assert torch.all((refined >= 0) & (refined <= 1))
+    assert torch.norm(refined - optimum) < 0.15
     assert torch.norm(refined - optimum) < torch.norm(bad_fallback - optimum)
 
 
@@ -448,3 +450,80 @@ def test_joint_nested_init_makes_both_arms_simulate_the_identical_initial_set(
         one_init = [(r["mixture"], r["eta"]) for r in csv.DictReader(f1) if r["phase"] == "INIT"]
         two_init = [(r["mixture"], r["eta"]) for r in csv.DictReader(f2) if r["phase"] == "INIT"]
     assert one_init == two_init and len(one_init) == n_init
+
+
+def test_refine_operating_point_returns_fallback_when_best_eta_is_invalid():
+    """Even when gpr2 exists, if gpc2 is absent and best_eta is invalid (EI skipped),
+    refinement has no signal and must return fallback rather than grid[0]."""
+    torch.manual_seed(0)
+    cfg = _heos_config()
+    system, _, _ = _hexane(cfg)
+    x = torch.rand(6, 4, dtype=torch.double)
+    y = torch.tensor([[0.01], [0.02], [0.03], [0.04], [0.05], [0.06]], dtype=torch.double)
+    gpr2 = fit_target_gp(x, y)
+    fallback = torch.tensor([0.37, 0.83], dtype=torch.double)
+    out = _refine_operating_point(None, None, gpr2, cfg.orc.infeasible_penalty,
+                                  torch.tensor([0.5, 0.5], dtype=torch.double),
+                                  2, system, fallback)
+    assert torch.equal(out, fallback)
+
+
+def test_onestage_order_is_monotonic_across_init_and_opt(tmp_path, monkeypatch):
+    """One-stage scbo_results.csv order must run continuously 1..N across INIT and OPT
+    (matching two-stage), never restarting at 1 in OPT."""
+    monkeypatch.setattr(orc_system_mod, "_evaluate", _varying_evaluate)
+    monkeypatch.setattr(orc_system_mod, "optimize_operating_conditions_robust",
+                        lambda *a, **k: (0.09, 5.0, 1.0))
+    for arch in ("nested", "joint"):
+        cfg = _heos_config(architecture=arch, cost_budget=6.0, process_cost=10.0, lab_cost=0.0)
+        res = onestage_mod.run_onestage(csv_path=DATA_CSV, mode="pure", n_init=3,
+                                        outdir=tmp_path / arch, config=cfg)
+        with open(res.outdir / "scbo_results.csv", newline="", encoding="utf-8") as fh:
+            orders = [int(r["order"]) for r in csv.DictReader(fh)]
+        assert orders == list(range(1, len(orders) + 1))
+
+
+def test_op_bounds_cache_respects_orc_config_changes():
+    """Changing ORC source/sink temperatures must invalidate the pressure-box cache."""
+    cfg1 = _heos_config()
+    cfg2 = replace(cfg1, orc=replace(cfg1.orc, t_in_source_c=120.0))
+    sys1, sim1, cand = _hexane(cfg1)
+    box1 = sys1.op_bounds(cand, sim1, cfg1.bo)
+    sim2 = orc_system_mod.ORCSimulator(orc=cfg2.orc, backend="HEOS")
+    box2 = sys1.op_bounds(cand, sim2, cfg2.bo)
+    assert not torch.allclose(box1, box2)
+
+
+def test_joint_twostage_radius_shrinks_as_pool_grows_and_n_scbo_counts_all_evals(
+    tmp_path, monkeypatch
+):
+    """In joint two-stage, effective_radius must shrink per Step-8 iteration as p_real grows,
+    and TwoStageResult.n_scbo must report total (INIT + OPT) evaluations."""
+    seen_radii = []
+    real_run_targeting = twostage_mod.run_targeting
+
+    def spy_targeting(p_star, metadata, p_real, normalizer, onehot, evaluated, fluids, config,
+                      radius=0.05, **kwargs):
+        seen_radii.append((p_real.shape[0], radius))
+        # Append a synthetic newly screened fluid so pool size grows across iterations.
+        new_idx = len(metadata) % len(fluids)
+        new_meta = list(metadata) + [(new_idx, None, 1.0)]
+        new_p = torch.cat([p_real, torch.tensor([[420.0 + len(metadata), 3.5e6]],
+                                                dtype=torch.double)], dim=0)
+        return new_meta, new_p, evaluated, [{"success": True, "row": len(new_meta) - 1, "dist": 0.0}]
+
+    monkeypatch.setattr(twostage_mod, "run_targeting", spy_targeting)
+    monkeypatch.setattr(orc_system_mod, "_evaluate", _varying_evaluate)
+
+    base = _heos_config(cost_budget=6.0, process_cost=10.0, lab_cost=0.0,
+                        num_restarts=2, raw_samples=16, mc_samples=16)
+    cfg = replace(base, twostage=replace(base.twostage, n_screen_init=8, required_valid_init=3,
+                                         n_property_targets=6, gpc_steps=20,
+                                         radius_mode="adaptive", radius_coverage=0.2))
+    res = twostage_mod.run_twostage(csv_path=DATA_CSV, mode="pure", n_init=3,
+                                    outdir=tmp_path, config=cfg)
+    assert res.n_scbo == 6
+    assert len(seen_radii) >= 2
+    assert seen_radii[-1][0] > seen_radii[0][0]
+    assert seen_radii[-1][1] < seen_radii[0][1]
+    assert real_run_targeting is not None

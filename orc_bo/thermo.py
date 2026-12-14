@@ -212,9 +212,28 @@ def h_isentropic_from_s_p(
         state.update(CP.PQ_INPUTS, p, 0)
         h_bub, s_bub = state.hmass(), state.smass()
         state.update(CP.PQ_INPUTS, p, 1)
-        h_dew, s_dew = state.hmass(), state.smass()
-        s_target = min(max(s_target, s_bub * 1.0001), s_dew * 0.9999)
-        lo, hi = h_bub, h_dew
+        t_dew, h_dew, s_dew = state.T(), state.hmass(), state.smass()
+        if s_target > s_dew:
+            lo, hi = h_dew, h_dew
+            for step in (10.0, 25.0, 50.0, 100.0, 200.0, 400.0):
+                try:
+                    state.update(CP.PT_INPUTS, p, t_dew + step)
+                    s_hi, h_hi = state.smass(), state.hmass()
+                except ThermoError:
+                    continue
+                if np.isfinite(s_hi) and np.isfinite(h_hi) and s_hi >= s_target:
+                    hi = h_hi
+                    break
+            if hi <= lo:
+                raise ValueError(
+                    f"isentropic solve could not bracket superheated entropy for {wf} at p={p:.0f} Pa"
+                )
+        elif s_target >= s_bub:
+            lo, hi = h_bub, h_dew
+        else:
+            raise ValueError(
+                f"isentropic turbine target entropy below saturated liquid for {wf} at p={p:.0f} Pa"
+            )
     else:
         state.update(CP.PQ_INPUTS, p, 0)
         t_bub, h_bub, s_bub = state.T(), state.hmass(), state.smass()
@@ -227,7 +246,7 @@ def h_isentropic_from_s_p(
             state.update(CP.PT_INPUTS, p, min(t_bub - 10.0, t_bub * 0.98))
             h_low = state.hmass()
         if s_target > s_bub:
-            s_target = s_bub * 0.9999
+            s_target = s_bub - 1e-4 * max(abs(s_bub), 1.0)
         lo, hi = min(h_low, h_bub), max(h_low, h_bub)
 
     def entropy_residual(h: float) -> float:

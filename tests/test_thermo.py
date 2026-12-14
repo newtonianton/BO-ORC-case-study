@@ -87,3 +87,38 @@ def test_refprop_mixture_matches_within_tolerance():
     # REFPROP mixture critical point should be physically sensible.
     assert 330 < tc < 355
     assert 3.5e6 < pc < 5.9e6
+
+
+def test_h_isentropic_superheated_fallback_matches_direct(monkeypatch):
+    """When direct (P, S) fails on a dry fluid's superheated turbine exhaust, the bisection
+    fallback must bracket in the superheated vapor region instead of clamping into the dome."""
+    import CoolProp.CoolProp as CP
+
+    wf = "n-Pentane"
+    st = thermo.make_abstract_state(wf, "HEOS")
+    st.update(CP.PQ_INPUTS, 8.0e5, 1)
+    s_in = st.smass()
+    p_cond = 1.0e5
+    h_direct = thermo.h_isentropic_from_s_p(s_in, p_cond, wf, "HEOS", "turbine")
+
+    st.update(CP.PQ_INPUTS, p_cond, 1)
+    assert s_in > st.smass(), "n-Pentane expansion 8->1 bar should be superheated"
+
+    real_make = thermo.make_abstract_state
+
+    class _NoPSState:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def update(self, pair, a, b):
+            if pair == CP.PSmass_INPUTS:
+                raise ValueError("forced PSmass failure")
+            return self._inner.update(pair, a, b)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(thermo, "make_abstract_state",
+                        lambda *a, **k: _NoPSState(real_make(*a, **k)))
+    h_fallback = thermo.h_isentropic_from_s_p(s_in, p_cond, wf, "HEOS", "turbine")
+    assert math.isclose(h_fallback, h_direct, rel_tol=1e-5, abs_tol=1.0)

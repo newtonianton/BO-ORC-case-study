@@ -129,7 +129,7 @@ Pass `--config path/to/config.toml` or set `ORC_BO_*` env vars (`ORC_BO_ARCHITEC
 ## Testing & Validation
 
 ```bash
-python -m pytest -q                  # 112 tests (nested + joint, ORC + membrane, REFPROP auto-skips if absent)
+python -m pytest -q                  # 121 tests (nested + joint, ORC + membrane, REFPROP auto-skips if absent)
 python scripts/validate_chys.py      # Check (A): cycle fidelity vs Chys et al. (2012) Table 4
 ```
 

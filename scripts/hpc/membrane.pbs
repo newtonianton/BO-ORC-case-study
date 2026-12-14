@@ -35,14 +35,15 @@ export ORC_BO_SYSTEM=membrane
 export ORC_BO_DATA_CSV="$REPO/orc_bo/data/polymer_library.csv"
 if [ "$ARCH" = "joint" ]; then
   export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-400}
+  export ORC_BO_RADIUS_COVERAGE=${ORC_BO_RADIUS_COVERAGE:-0.2}
 else
   export ORC_BO_COST_BUDGET=${ORC_BO_COST_BUDGET:-100}
+  export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
 fi
 export ORC_BO_PROCESS_COST=50
 export ORC_BO_LAB_COST=0
 export ORC_BO_N_SCREEN_INIT=150
 export ORC_BO_N_SIM_INIT=10
-export ORC_BO_RADIUS_NORM=${ORC_BO_RADIUS_NORM:-0.02}
 
 N_INIT=${N_INIT:-20}
 OUTDIR=${OUTDIR:-bench/membrane_v1}

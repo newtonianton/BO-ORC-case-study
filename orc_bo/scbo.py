@@ -76,12 +76,21 @@ def best_feasible_index(y: Tensor, c: Tensor) -> Tensor:
     return c.clamp(min=0).sum(dim=-1).argmin()
 
 
+def _seed_state(state: ScboState, y_init: Tensor, c_init: Tensor) -> ScboState:
+    y_flat = y_init.squeeze(-1)
+    idx = best_feasible_index(y_flat, c_init)
+    state.best_value = float(y_flat[idx].item())
+    state.best_constraint_values = c_init[idx].clone()
+    return state
+
+
 def _update_state(state: ScboState, y_new: Tensor, c_new: Tensor) -> ScboState:
-    idx = best_feasible_index(y_new, c_new)
-    y, c = y_new[idx], c_new[idx]
+    y_flat = y_new.squeeze(-1)
+    idx = best_feasible_index(y_flat, c_new)
+    y, c = y_flat[idx], c_new[idx]
     if (c <= 0).all():
         threshold = state.best_value + 1e-3 * abs(state.best_value)
-        improved = y > threshold or (state.best_constraint_values > 0).any()
+        improved = bool(y > threshold) or bool((state.best_constraint_values > 0).any())
     else:
         v_next = c.clamp(min=0).sum(dim=-1)
         v_incumbent = state.best_constraint_values.clamp(min=0).sum(dim=-1)
@@ -91,7 +100,7 @@ def _update_state(state: ScboState, y_new: Tensor, c_new: Tensor) -> ScboState:
         state.success_counter += 1
         state.failure_counter = 0
         state.best_value = float(y.item())
-        state.best_constraint_values = c
+        state.best_constraint_values = c.clone()
     else:
         state.success_counter = 0
         state.failure_counter += 1
@@ -204,6 +213,7 @@ def run_scbo(
     state = ScboState(dim, batch_size=bo.batch_size, length=bo.tr_length_init,
                       length_min=bo.tr_length_min, length_max=bo.tr_length_max,
                       success_tolerance=bo.success_tolerance, n_constraints=n_constraints)
+    state = _seed_state(state, y, c)
     sobol_batch = SobolEngine(dim, scramble=True, seed=derive_seed(7002) + seed_offset)
 
     while not state.restart_triggered:
@@ -271,7 +281,7 @@ def optimize_operating_conditions(
         def _to_pressure(real: Tensor) -> Tensor:
             return real
 
-    def evaluate(x_unit: Tensor) -> Tuple[float, float, float]:
+    def evaluate(x_unit: Tensor) -> Tuple[float, float, float, float]:
         real = _to_pressure(unnormalize(x_unit, bounds))
         p_evap_bar, p_cond_bar = float(real[0]), float(real[1])
         result = simulator.simulate(wf, p_evap_bar, p_cond_bar)
@@ -292,10 +302,10 @@ def optimize_operating_conditions(
     x, y, c, state = run_scbo(dim, observe, bo, seed_offset=seed_offset, n_constraints=3)
 
     if (state.best_constraint_values <= 0).all():
-        idx = torch.where(y == state.best_value)
+        idx = best_feasible_index(y.squeeze(-1), c)
         eta = float(y[idx].item())
-        real = _to_pressure(unnormalize(x[idx[0]], bounds))
-        result: OperatingPoint = (eta, float(real[:, 0].item()), float(real[:, 1].item()))
+        real = _to_pressure(unnormalize(x[idx], bounds))
+        result: OperatingPoint = (eta, float(real[0].item()), float(real[1].item()))
     else:
         result = (penalty, -1.0, -1.0)
 

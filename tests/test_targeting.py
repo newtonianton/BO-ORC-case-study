@@ -103,3 +103,37 @@ def test_validity_gpc_negative_prior_demotes_unknown_regions():
 
     pneg_valid = gpc_predict_proba(mneg, lneg, x[:3])
     assert float(pneg_valid.mean()) > float(pneg_far.mean()) + 0.1
+
+
+def test_run_targeting_counts_failed_measures_against_budget():
+    """Failed property screens must decrement tries_left so run_targeting respects
+    budget_per_target and cannot infinite-loop when measure returns None."""
+    from dataclasses import replace
+
+    from orc_bo.pipelines.common import Fluid
+    from orc_bo.targeting import run_targeting
+
+    fluids = [Fluid(name=f"F{i}", refprop=f"F{i}") for i in range(5)]
+    onehot = torch.eye(len(fluids), dtype=DTYPE)
+    metadata = [(0, 1, 0.5), (1, 2, 0.5), (2, 3, 0.5)]
+    p_real = torch.tensor([[350.0, 3.0e6], [400.0, 4.0e6], [450.0, 5.0e6]], dtype=DTYPE)
+    norm = PropNormalizer(("Tc", "Pc"))
+    norm.fit_from_real_points(p_real)
+    target = torch.tensor([[520.0, 6.0e6]], dtype=DTYPE)
+    cfg = replace(AppConfig(), bo=replace(AppConfig().bo, num_restarts=2, raw_samples=16,
+                                          mc_samples=16))
+
+    calls = {"n": 0}
+
+    def always_fail(sel):
+        calls["n"] += 1
+        return None
+
+    evaluated = {(0, 1, 0.5), (1, 2, 0.5), (2, 3, 0.5)}
+    _, _, evaluated_out, results = run_targeting(
+        target, list(metadata), p_real.clone(), norm, onehot, evaluated, fluids, cfg,
+        radius=0.05, budget_per_target=2, mode="mixture", measure=always_fail,
+    )
+    assert calls["n"] == 2
+    assert results[0]["success"] is False
+    assert all(j2 is None or j1 < j2 for (j1, j2, _) in evaluated_out)

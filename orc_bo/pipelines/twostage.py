@@ -64,7 +64,8 @@ def _refine_operating_point(
     iteration: int = 0,
     n_grid: int = 2048,
 ) -> torch.Tensor:
-    if op_dim <= 0 or (gpc2_model is None and gpr2 is None):
+    use_ei = gpr2 is not None and system.is_valid(best_eta)
+    if op_dim <= 0 or (gpc2_model is None and not use_ei):
         return fallback
     grid = SobolEngine(dimension=op_dim, scramble=True,
                        seed=derive_seed(8101) + iteration).draw(n_grid).to(**TKWARGS)
@@ -72,13 +73,15 @@ def _refine_operating_point(
     score = torch.ones(n_grid, **TKWARGS)
     if gpc2_model is not None:
         score = score * gpc_predict_proba(gpc2_model, gpc2_lik, pts)
-    if gpr2 is not None and system.is_valid(best_eta):
+    if use_ei:
         try:
             ei = LogExpectedImprovement(gpr2, best_f=best_eta)
             with torch.no_grad():
                 score = score * ei(pts.unsqueeze(1)).exp()
         except Exception as exc:
             logger.debug("EI term skipped in operating-point refinement: %s", exc)
+            if gpc2_model is None:
+                return fallback
     if not torch.isfinite(score).any():
         return fallback
     return grid[int(torch.argmax(score).item())]
@@ -245,7 +248,6 @@ def _run_twostage_nested(
 
     best_eta = -float("inf")
     best_name = "(none)"
-    n_scbo = 0
     scbo_props: List[List[float]] = []
     scbo_eta: List[float] = []
     scbo_keys: Set[MixtureKey] = set()
@@ -263,7 +265,6 @@ def _run_twostage_nested(
                 break
             eta, *op_point = system.inner_optimize(cand, simulator, config.bo)
             order += 1
-            n_scbo += 1
             scbo_keys.add(mixture_key_canonical(cand.j1, cand.j2, cand.x1))
             writer.record(PHASE_INIT, order, mode, cand, eta, *op_point)
             scbo_props.append([cand.tc, cand.pc])
@@ -299,7 +300,7 @@ def _run_twostage_nested(
         best_name=best_name,
         best_eta=(best_eta if best_eta > -float("inf")
                   else system.infeasible_penalty(simulator)),
-        n_scbo=n_scbo,
+        n_scbo=order,
         n_targets_satisfied=num_reached,
         outdir=subdir,
     )
@@ -398,7 +399,6 @@ def _run_twostage_joint(
 
     best_eta = -float("inf")
     best_name = "(none)"
-    n_scbo = 0
     scbo_props: List[List[float]] = []
     scbo_u: List[List[float]] = []
     scbo_eta: List[float] = []
@@ -424,7 +424,6 @@ def _run_twostage_joint(
                             PHASE_INIT, n_sim_init)
             eta, op_point = system.evaluate(cand, u, simulator, config.bo)
             order += 1
-            n_scbo += 1
             scbo_keys.add(mixture_key_canonical(cand.j1, cand.j2, cand.x1))
             writer.record(PHASE_INIT, order, mode, cand, eta, *op_point)
             scbo_props.append([cand.tc, cand.pc])
@@ -463,7 +462,7 @@ def _run_twostage_joint(
         best_name=best_name,
         best_eta=(best_eta if best_eta > -float("inf")
                   else system.infeasible_penalty(simulator)),
-        n_scbo=n_scbo,
+        n_scbo=order,
         n_targets_satisfied=num_reached,
         outdir=subdir,
     )
@@ -772,15 +771,16 @@ def _exploitation_loop_joint(
                 y_valid = torch.tensor([[1.0 if v else 0.0] for v in valid], **TKWARGS)
                 gpc2_model, gpc2_lik = train_gpc(x_all, y_valid, steps=ts.gpc_steps,
                                                  lr=ts.gpc_lr, prior_mean=ts.validity_prior_mean)
-            if len(scbo_eta) >= 3:
+            if len(scbo_eta) >= 3 and max(scbo_eta) > min(scbo_eta):
                 y_eta = torch.tensor([[e] for e in scbo_eta], **TKWARGS)
                 gpr2 = fit_target_gp(x_all, y_eta)
         if inverse:
+            cur_radius = effective_radius(ts, p_real.shape[0])
             (chosen, u_star, asked_targets_real, labels, metadata,
              p_real) = _propose_by_inverse_design_joint(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, evaluated_mixtures, metadata, p_real, asked_targets_real, labels,
-                normalizer, config, mode, writer, system=system, radius=radius,
+                normalizer, config, mode, writer, system=system, radius=cur_radius,
                 iteration=iteration,
             )
             x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)

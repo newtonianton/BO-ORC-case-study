@@ -36,7 +36,7 @@ Verify REFPROP and the test suite from the repository root (`$HOME/orc_bo`):
 ```bash
 export ORC_BO_REFPROP_PATH=$HOME/refprop
 python -c "from orc_bo import thermo; print(thermo.critical_properties('Isopentane','n-Hexane',0.5))"
-python -m pytest -q   # expect 112 passed with REFPROP available
+python -m pytest -q   # expect 121 passed with REFPROP available
 ```
 
 ---

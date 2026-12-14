@@ -20,7 +20,9 @@ from gpytorch.mlls import ExactMarginalLogLikelihood
 from torch.quasirandom import SobolEngine
 
 from .config import AppConfig
-from .geometry import MixtureKey, format_mixture_name, simplex_row, snap_selection
+from .geometry import (
+    MixtureKey, format_mixture_name, mixture_key_canonical, simplex_row, snap_selection,
+)
 from .logging_setup import get_logger
 from .pipelines.common import TKWARGS
 from .seeding import base_seed
@@ -303,9 +305,10 @@ def run_targeting(
                 min_frac=config.mixture.min_mole_frac,
                 representation=config.bo.chem_representation,
             )
-            if selection not in claimed:
+            key = mixture_key_canonical(*selection)
+            if key not in claimed:
                 proposed[k] = selection
-                claimed.add(selection)
+                claimed.add(key)
 
         if not proposed:
             for k in active:
@@ -313,14 +316,14 @@ def run_targeting(
             continue
 
         for k, (j1, j2, x1) in proposed.items():
-            evaluated_mixtures.add((j1, j2, x1))
+            evaluated_mixtures.add(mixture_key_canonical(j1, j2, x1))
+            tries_left[k] -= 1
             props = measure((j1, j2, x1))
             if props is None:
                 continue
             metadata.append((j1, j2, x1))
             p_real = torch.cat([p_real, props.unsqueeze(0)], dim=0)
             x_train = torch.cat([x_train, simplex_row(onehot, j1, j2, x1).unsqueeze(0)], dim=0)
-            tries_left[k] -= 1
 
         normalizer.maybe_expand(p_real)
         p_norm = normalizer.to_norm(p_real, clip=False)

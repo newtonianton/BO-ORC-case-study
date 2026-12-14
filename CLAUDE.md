@@ -86,17 +86,18 @@ architecture and full resolved config.
 
 ---
 
-## 4. Open Items (Not Changed During Cleanup)
+## 4. Open Items
 
-- **Joint `effective_radius` in Step 8**: `orc_bo/pipelines/twostage.py` currently computes
-  `effective_radius(ts, len(screened))` once after Stage 1 rather than recomputing as `p_real`
-  grows in `_exploitation_loop_joint` (even though `scripts/hpc/campaign.pbs` describes it as
-  shrinking with pool size). Left untouched so algorithm changes stay separate from repo cleanup.
-- **Membrane exact inner polish**: `membrane_v1` showed an arm-dependent inner-SCBO regret tail
-  and cross-platform variance; add `max(SCBO, exact_optimum)` before any new membrane campaign.
-- **Joint membrane spacing**: membrane in `joint` still uses its global log-area/log-thickness
-  box (only ORC linear pressure spacing has been benchmarked).
-- **Joint campaign re-run**: `bench/joint_campaign` predates the `eff2723` fixes; re-run with
+- **Membrane inner SCBO**: `membrane_v1` showed an arm-dependent inner-SCBO regret tail and
+  cross-platform variance, though exact closed-form polish is intentionally **not** wired into
+  `systems/membrane.py` so the inner optimization algorithm is assessed fairly without analytical
+  shortcuts (the `scbo.py` Sobol-init state bug fix still improves SCBO directly).
+- **Joint membrane spacing**: membrane in `joint` uses log scaling for `(A_m, delta)` and linear
+  `dp` (measured 7.6% overall / 12.5% viable feasibility vs 0.5% for all-linear), and has not
+  yet had a full HPC campaign run (`scripts/hpc/membrane.pbs -v ARCH=joint`).
+- **Joint campaign re-run**: `bench/joint_campaign` predates `eff2723` and the post-cleanup bug
+  fixes (including dynamic Step-8 `effective_radius`, `run_scbo` init-state seeding, and
+  `run_targeting` retry counting); re-run with
   `qsub -J 1-200 -v ARCH=joint,N_SEEDS=50,OUTDIR=bench/joint_campaign_v2 scripts/hpc/campaign.pbs`.
 - **Windows `venv/` in OneDrive**: `venv/` inside OneDrive triggers Files On-Demand reparse
   points; consider relocating the local venv outside OneDrive (e.g., `C:\venvs\orc_bo`).

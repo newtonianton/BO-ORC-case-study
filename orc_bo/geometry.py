@@ -49,7 +49,7 @@ def is_composition_novel(
             x_diff = abs(x1 - x_eval)
         else:
             x_diff = abs(x1 - (1.0 - x_eval))
-        if x_diff < composition_threshold:
+        if x_diff < composition_threshold - 1e-9:
             return False
     return True
 
