@@ -179,7 +179,12 @@ def initial_design(
             config.mixture.composition_threshold, config.mixture.min_mole_frac,
         )
         x1 = init_composition(j2, x1, x_rng, config)
-        evaluated_mixtures.add(mixture_key_canonical(j1, j2, x1))
+        key = mixture_key_canonical(j1, j2, x1)
+        if key in evaluated_mixtures:
+            if mode == "pure":
+                break
+            continue
+        evaluated_mixtures.add(key)
         cand = realize(mode, j1, j2, x1, fluids, feat, config)
         if cand is None:
             continue

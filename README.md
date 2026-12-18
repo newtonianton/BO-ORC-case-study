@@ -132,7 +132,7 @@ Always load configuration via `orc_bo.config.load_config()`.
 ## Testing & Validation
 
 ```bash
-python -m pytest -q                  # 126 tests (joint + nested + nested_polish, ORC + membrane, REFPROP auto-skips if absent)
+python -m pytest -q                  # 130 tests (joint + nested + nested_polish, ORC + membrane, REFPROP auto-skips if absent)
 python scripts/validate_chys.py      # Check (A): cycle fidelity vs Chys et al. (2012) Table 4
 ```
 

@@ -137,3 +137,133 @@ def test_run_targeting_counts_failed_measures_against_budget():
     assert calls["n"] == 2
     assert results[0]["success"] is False
     assert all(j2 is None or j1 < j2 for (j1, j2, _) in evaluated_out)
+
+
+def test_initial_design_pure_caps_at_library_size_with_no_duplicates():
+    """When n_screen_init exceeds the pure-fluid library size (e.g. 150 > 61 ORC fluids),
+    initial_design must stop once all unique pure fluids are drawn instead of appending duplicates."""
+    from dataclasses import replace
+
+    from orc_bo.pipelines.common import Candidate, Fluid, initial_design
+
+    fluids = [Fluid(name=f"F{i}", refprop=f"F{i}") for i in range(5)]
+    eye = torch.eye(len(fluids), dtype=DTYPE)
+    cfg = replace(AppConfig(), twostage=replace(AppConfig().twostage, n_screen_init=20))
+
+    def fake_realize(mode, j1, j2, x1, items, feat, config):
+        return Candidate(j1, None, 1.0, items[j1].name, None, items[j1].name, items[j1].name,
+                         350.0 + 10.0 * j1, 3.0e6, 1.0e4, feat[j1].clone())
+
+    seen = set()
+    design = initial_design("pure", fluids, eye, cfg, seed=0, n_take=None,
+                            evaluated_mixtures=seen, realize=fake_realize)
+    assert len(design) == len(fluids)
+    assert len({c.name for c in design}) == len(fluids)
+
+
+def test_run_targeting_skips_gp_when_pure_library_exhausted(monkeypatch):
+    """Once every pure species is already screened, run_targeting must exit immediately
+    without fitting GPR1 or appending duplicate rows."""
+    from dataclasses import replace
+
+    from orc_bo import targeting as targeting_mod
+    from orc_bo.pipelines.common import Fluid
+
+    fluids = [Fluid(name=f"F{i}", refprop=f"F{i}") for i in range(4)]
+    onehot = torch.eye(len(fluids), dtype=DTYPE)
+    metadata = [(i, None, 1.0) for i in range(4)]
+    p_real = torch.tensor([[350.0, 3.0e6], [380.0, 3.5e6], [410.0, 4.0e6], [440.0, 4.5e6]],
+                          dtype=DTYPE)
+    norm = PropNormalizer(("Tc", "Pc"))
+    norm.fit_from_real_points(p_real)
+    target = torch.tensor([[550.0, 7.0e6]], dtype=DTYPE)
+    evaluated = {(i, None, 1.0) for i in range(4)}
+
+    def fail_gp(*a, **k):
+        raise AssertionError("fit_property_gp must not be called when pure library is exhausted")
+
+    monkeypatch.setattr(targeting_mod, "fit_property_gp", fail_gp)
+    cfg = replace(AppConfig(), bo=replace(AppConfig().bo, num_restarts=2, raw_samples=16,
+                                          mc_samples=16))
+    meta_out, p_out, _, results = targeting_mod.run_targeting(
+        target, list(metadata), p_real.clone(), norm, onehot, evaluated, fluids, cfg,
+        radius=0.01, budget_per_target=3, mode="pure",
+        measure=lambda sel: (_ for _ in ()).throw(AssertionError("measure should not be called")),
+    )
+    assert len(meta_out) == 4 and p_out.shape[0] == 4
+    assert results[0]["success"] is False
+
+
+def test_run_targeting_never_appends_duplicate_selection(monkeypatch):
+    """If snap_selection can only return an already-evaluated mixture, run_targeting must
+    stop cleanly without re-measuring or appending duplicates."""
+    from dataclasses import replace
+
+    from orc_bo import targeting as targeting_mod
+    from orc_bo.pipelines.common import Fluid
+
+    fluids = [Fluid(name=f"F{i}", refprop=f"F{i}") for i in range(4)]
+    onehot = torch.eye(len(fluids), dtype=DTYPE)
+    metadata = [(0, 1, 0.5), (1, 2, 0.5), (2, 3, 0.5)]
+    p_real = torch.tensor([[350.0, 3.0e6], [400.0, 4.0e6], [450.0, 5.0e6]], dtype=DTYPE)
+    norm = PropNormalizer(("Tc", "Pc"))
+    norm.fit_from_real_points(p_real)
+    target = torch.tensor([[550.0, 7.0e6]], dtype=DTYPE)
+    evaluated = set(metadata)
+
+    monkeypatch.setattr(targeting_mod, "snap_selection", lambda *a, **k: (0, 1, 0.5))
+    cfg = replace(AppConfig(), bo=replace(AppConfig().bo, num_restarts=2, raw_samples=16,
+                                          mc_samples=16))
+    meta_out, p_out, _, results = targeting_mod.run_targeting(
+        target, list(metadata), p_real.clone(), norm, onehot, evaluated, fluids, cfg,
+        radius=0.01, budget_per_target=3, mode="mixture",
+        measure=lambda sel: (_ for _ in ()).throw(AssertionError("duplicate must not be measured")),
+    )
+    assert len(meta_out) == 3 and p_out.shape[0] == 3
+    assert results[0]["success"] is False
+
+
+def test_run_targeting_reuses_round1_hyperparams_on_subsequent_rounds(monkeypatch):
+    """Within one targeting call, fit_gpytorch_mll should fit GPR1 on Round 1 and reuse those
+    hyperparameters on Rounds 2 and 3 when normalizer bounds do not expand."""
+    from dataclasses import replace
+
+    from orc_bo import targeting as targeting_mod
+    from orc_bo.pipelines.common import Fluid
+
+    fluids = [Fluid(name=f"F{i}", refprop=f"F{i}") for i in range(6)]
+    onehot = torch.eye(len(fluids), dtype=DTYPE)
+    metadata = [(0, 1, 0.5), (1, 2, 0.5), (2, 3, 0.5), (3, 4, 0.5)]
+    p_real = torch.tensor([[300.0, 2.0e6], [350.0, 3.0e6], [450.0, 5.0e6], [500.0, 6.0e6]],
+                          dtype=DTYPE)
+    norm = PropNormalizer(("Tc", "Pc"))
+    norm.fit_from_real_points(p_real)
+    target = torch.tensor([[700.0, 8.5e6]], dtype=DTYPE)
+    evaluated = set(metadata)
+
+    mll_calls = {"n": 0}
+    real_fit = targeting_mod.fit_gpytorch_mll
+
+    def counting_fit(*a, **k):
+        mll_calls["n"] += 1
+        return real_fit(*a, **k)
+
+    monkeypatch.setattr(targeting_mod, "fit_gpytorch_mll", counting_fit)
+
+    measured = []
+
+    def in_bounds_measure(sel):
+        measured.append(sel)
+        k = len(measured)
+        return torch.tensor([360.0 + 10.0 * k, 3.2e6 + 0.1e6 * k], dtype=DTYPE)
+
+    cfg = replace(AppConfig(), bo=replace(AppConfig().bo, num_restarts=2, raw_samples=16,
+                                          mc_samples=16))
+    meta_out, p_out, _, results = targeting_mod.run_targeting(
+        target, list(metadata), p_real.clone(), norm, onehot, evaluated, fluids, cfg,
+        radius=0.01, budget_per_target=3, mode="mixture", measure=in_bounds_measure,
+    )
+    assert len(measured) == 3
+    assert len(meta_out) == 7 and p_out.shape[0] == 7
+    assert mll_calls["n"] == 1
+    assert results[0]["success"] is False

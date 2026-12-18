@@ -115,10 +115,23 @@ def fit_target_gp(x: torch.Tensor, y: torch.Tensor) -> SingleTaskGP:
     return model
 
 
-def fit_property_gp(x: torch.Tensor, p_norm: torch.Tensor) -> SingleTaskGP:
+def fit_property_gp(
+    x: torch.Tensor,
+    p_norm: torch.Tensor,
+    template: Optional[SingleTaskGP] = None,
+) -> SingleTaskGP:
     y = p_norm + 1e-8 * torch.randn_like(p_norm)
     model = SingleTaskGP(x, y, outcome_transform=Standardize(m=y.shape[-1]))
-    fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
+    if template is None:
+        fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
+    else:
+        src = template.state_dict()
+        dst = model.state_dict()
+        for name, val in src.items():
+            if name in dst and not name.startswith("outcome_transform.") and dst[name].shape == val.shape:
+                dst[name] = val.clone()
+        model.load_state_dict(dst)
+        model.eval()
     return model
 
 
@@ -264,6 +277,19 @@ def run_targeting(
     hit_row = [r if r >= 0 else None for r in pre_rows]
     hit_dist = list(pre_dmin)
 
+    def _pure_exhausted() -> bool:
+        return mode == "pure" and all(
+            (i, None, 1.0) in evaluated_mixtures for i in range(len(fluids))
+        )
+
+    if _pure_exhausted() or not any((not done[k]) and tries_left[k] > 0 for k in range(n_targets)):
+        results = [
+            {"success": done[k], "row": hit_row[k] if done[k] else None,
+             "dist": hit_dist[k] if done[k] else None}
+            for k in range(n_targets)
+        ]
+        return metadata, p_real, evaluated_mixtures, results
+
     sampler = SobolQMCNormalSampler(sample_shape=torch.Size([config.bo.mc_samples]))
     t_dim = onehot.shape[1]
     bounds = torch.stack([torch.zeros(t_dim, **TKWARGS), torch.ones(t_dim, **TKWARGS)])
@@ -273,15 +299,22 @@ def run_targeting(
         return torch.stack(rows, dim=0)
 
     x_train = x_rows()
+    gpr1: Optional[SingleTaskGP] = None
+    bounds_changed = False
+    added_any = True
     round_id = 0
     while any((not done[k]) and tries_left[k] > 0 for k in range(n_targets)):
+        if _pure_exhausted():
+            break
         round_id += 1
         active = [k for k in range(n_targets) if not done[k] and tries_left[k] > 0]
-        normalizer.maybe_expand(p_real)
         p_norm = normalizer.to_norm(p_real, clip=False)
         targets_norm = normalizer.to_norm(targets_real, clip=False)
 
-        gpr1 = fit_property_gp(x_train, p_norm)
+        if gpr1 is None or bounds_changed:
+            gpr1 = fit_property_gp(x_train, p_norm)
+        elif added_any:
+            gpr1 = fit_property_gp(x_train, p_norm, template=gpr1)
         proposed: Dict[int, MixtureKey] = {}
         claimed: set[MixtureKey] = set()
         for k in active:
@@ -306,7 +339,7 @@ def run_targeting(
                 representation=config.bo.chem_representation,
             )
             key = mixture_key_canonical(*selection)
-            if key not in claimed:
+            if key not in evaluated_mixtures and key not in claimed:
                 proposed[k] = selection
                 claimed.add(key)
 
@@ -315,6 +348,7 @@ def run_targeting(
                 tries_left[k] = 0
             continue
 
+        added_any = False
         for k, (j1, j2, x1) in proposed.items():
             evaluated_mixtures.add(mixture_key_canonical(j1, j2, x1))
             tries_left[k] -= 1
@@ -324,8 +358,9 @@ def run_targeting(
             metadata.append((j1, j2, x1))
             p_real = torch.cat([p_real, props.unsqueeze(0)], dim=0)
             x_train = torch.cat([x_train, simplex_row(onehot, j1, j2, x1).unsqueeze(0)], dim=0)
+            added_any = True
 
-        normalizer.maybe_expand(p_real)
+        _, bounds_changed = normalizer.maybe_expand(p_real)
         p_norm = normalizer.to_norm(p_real, clip=False)
         targets_norm = normalizer.to_norm(targets_real, clip=False)
         for k in range(n_targets):

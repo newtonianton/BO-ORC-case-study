@@ -775,12 +775,11 @@ def _exploitation_loop_joint(
                 y_eta = torch.tensor([[e] for e in scbo_eta], **TKWARGS)
                 gpr2 = fit_target_gp(x_all, y_eta)
         if inverse:
-            cur_radius = effective_radius(ts, p_real.shape[0])
             (chosen, u_star, asked_targets_real, labels, metadata,
              p_real) = _propose_by_inverse_design_joint(
                 gpc1_model, gpc1_lik, gpc2_model, gpc2_lik, gpr2, best_eta, fluids, onehot,
                 scbo_keys, evaluated_mixtures, metadata, p_real, asked_targets_real, labels,
-                normalizer, config, mode, writer, system=system, radius=cur_radius,
+                normalizer, config, mode, writer, system=system, radius=radius,
                 iteration=iteration,
             )
             x_gpc, y_gpc = _reachability_training_set(asked_targets_real, labels, p_real, normalizer)

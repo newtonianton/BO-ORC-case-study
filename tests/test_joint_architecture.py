@@ -495,11 +495,12 @@ def test_op_bounds_cache_respects_orc_config_changes():
     assert not torch.allclose(box1, box2)
 
 
-def test_joint_twostage_radius_shrinks_as_pool_grows_and_n_scbo_counts_all_evals(
+def test_joint_twostage_keeps_stage1_radius_and_n_scbo_counts_all_evals(
     tmp_path, monkeypatch
 ):
-    """In joint two-stage, effective_radius must shrink per Step-8 iteration as p_real grows,
-    and TwoStageResult.n_scbo must report total (INIT + OPT) evaluations."""
+    """In joint two-stage, reach radius stays fixed at Stage 1's adaptive value (so GPC1 labels
+    keep a consistent meaning and targeting does not runaway-shrink), and TwoStageResult.n_scbo
+    reports total (INIT + OPT) evaluations."""
     seen_radii = []
     real_run_targeting = twostage_mod.run_targeting
 
@@ -526,7 +527,8 @@ def test_joint_twostage_radius_shrinks_as_pool_grows_and_n_scbo_counts_all_evals
     assert res.n_scbo == 6
     assert len(seen_radii) >= 2
     assert seen_radii[-1][0] > seen_radii[0][0]
-    assert seen_radii[-1][1] < seen_radii[0][1]
+    assert seen_radii[-1][1] == seen_radii[0][1]
+    assert seen_radii[0][1] == twostage_mod.effective_radius(cfg.twostage, 8)
     assert real_run_targeting is not None
 
 
